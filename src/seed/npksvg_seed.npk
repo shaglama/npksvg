@@ -1,0 +1,126 @@
+// Phase-0 Executable Seed & NIKOS Formal Soundness Harness for npksvg (shaglama/npksvg).
+mod:npksvg_seed;
+
+pub fixed int64:SVG_MAX_XML_DEPTH        = 128i64;
+pub fixed int64:SVG_MAX_ATTRS_PER_ELEM   = 128i64;   // Defeats CVE-2026-92987 quadratic attribute validation DoS
+pub fixed int64:SVG_MAX_EXPANDED_NODES   = 65536i64; // Global <use> DAG expansion cap (defeats vectorcraft#3564 bomb)
+
+// 1. Hardened Zero-DTD, Zero-XInclude, Bounded-Attribute & Global `<use>` Budget Gate.
+pub func:check_svg_security_budget = bool(int64:xml_depth, int64:attr_cnt, bool:saw_entity_decl, bool:saw_xi_include, int64:expanded_nodes, int64:svgz_ratio) pure never fails {
+    if (saw_entity_decl || saw_xi_include) { pass false; }
+    if ((xml_depth < 0i64) || (xml_depth > 128i64)) { pass false; }
+    if ((attr_cnt < 0i64) || (attr_cnt > 128i64)) { pass false; }
+    if ((expanded_nodes < 0i64) || (expanded_nodes > 65536i64)) { pass false; }
+    // `.svgz` gzip bomb cap: reject compression ratios > 100:1
+    if ((svgz_ratio < 0i64) || (svgz_ratio > 100i64)) { pass false; }
+    pass true;
+};
+
+// 2. W3C SVG 2 `stroke-dasharray` / `stroke-dashoffset` Safe Modulo Normalizer.
+// Returns `-1` when `pattern_sum_q6 <= 0` (e.g. `stroke-dasharray="0 0"` -> spec mandates treating as `none`, preventing div-by-zero / infinite dash loop!).
+pub func:normalize_dash_offset_q6 = int64(int64:pattern_sum_q6, int64:raw_offset_q6, bool:has_negative_entry) pure never fails {
+    if (has_negative_entry) { pass (0i64 - 1i64); }
+    if (pattern_sum_q6 <= 0i64) { pass (0i64 - 1i64); }
+    int64:psum = is (pattern_sum_q6 > 67108864i64) : 67108864i64 : pattern_sum_q6;
+    int64:roff = is (raw_offset_q6 < (0i64 - 67108864i64)) : (0i64 - 67108864i64) : (is (raw_offset_q6 > 67108864i64) : 67108864i64 : raw_offset_q6);
+    if (roff >= 0i64) {
+        pass (roff % psum);
+    }
+    int64:neg_mag = 0i64 - roff;
+    int64:rem = neg_mag % psum;
+    if (rem == 0i64) { pass 0i64; }
+    pass (psum - rem);
+};
+
+// 3. Deterministic Zero-Float `viewBox` `xMidYMid meet` Uniform Scale (`Q16.16`) & Centered Offset (`Q26.6`) Synthesizer.
+#[derive(Copy)]
+pub struct:ViewBoxMeetQ16 = {
+    bool:valid;
+    int64:scale_q16;
+    int64:tx_q6;
+    int64:ty_q6;
+};
+
+pub func:compute_viewbox_xmid_ymid_meet = ViewBoxMeetQ16(int64:min_x_q6, int64:min_y_q6, int64:vb_w_q6, int64:vb_h_q6, int64:vp_w_q6, int64:vp_h_q6) pure never fails {
+    if (vb_w_q6 <= 0i64) {
+        pass ViewBoxMeetQ16{ valid: false, scale_q16: 0i64, tx_q6: 0i64, ty_q6: 0i64 };
+    }
+    if (vb_h_q6 <= 0i64) {
+        pass ViewBoxMeetQ16{ valid: false, scale_q16: 0i64, tx_q6: 0i64, ty_q6: 0i64 };
+    }
+    if ((vp_w_q6 <= 0i64) || (vp_h_q6 <= 0i64)) {
+        pass ViewBoxMeetQ16{ valid: false, scale_q16: 0i64, tx_q6: 0i64, ty_q6: 0i64 };
+    }
+    int64:bw = is (vb_w_q6 > 16777216i64) : 16777216i64 : vb_w_q6;
+    int64:bh = is (vb_h_q6 > 16777216i64) : 16777216i64 : vb_h_q6;
+    int64:pw = is (vp_w_q6 > 16777216i64) : 16777216i64 : vp_w_q6;
+    int64:ph = is (vp_h_q6 > 16777216i64) : 16777216i64 : vp_h_q6;
+    int64:mx = is (min_x_q6 < (0i64 - 16777216i64)) : (0i64 - 16777216i64) : (is (min_x_q6 > 16777216i64) : 16777216i64 : min_x_q6);
+    int64:my = is (min_y_q6 < (0i64 - 16777216i64)) : (0i64 - 16777216i64) : (is (min_y_q6 > 16777216i64) : 16777216i64 : min_y_q6);
+
+    int64:sx_q16 = (pw * 65536i64) / bw;
+    int64:sy_q16 = (ph * 65536i64) / bh;
+    int64:s_q16 = is (sx_q16 < sy_q16) : sx_q16 : sy_q16;
+    // A sliver of a viewBox (`1/64 px` wide under a huge viewport) asks for a scale near 2^40, and `min_x * scale` would overflow.
+    // Beyond 65536x (`2^32` in Q16) the element is not renderable: report it invalid, which draws nothing.
+    if (s_q16 > 4294967296i64) {
+        pass ViewBoxMeetQ16{ valid: false, scale_q16: 0i64, tx_q6: 0i64, ty_q6: 0i64 };
+    }
+
+    int64:scaled_w_q6 = (bw * s_q16) >> 16i64;
+    int64:scaled_h_q6 = (bh * s_q16) >> 16i64;
+    int64:min_x_scaled = (mx * s_q16) >> 16i64;
+    int64:min_y_scaled = (my * s_q16) >> 16i64;
+
+    int64:tx = ((pw - scaled_w_q6) / 2i64) - min_x_scaled;
+    int64:ty = ((ph - scaled_h_q6) / 2i64) - min_y_scaled;
+    pass ViewBoxMeetQ16{ valid: true, scale_q16: s_q16, tx_q6: tx, ty_q6: ty };
+};
+
+pub func:nikos_proof_harness = int32() never fails {
+    // 1. Security budget accepts clean icon, rejects `<!ENTITY>`, `<xi:include>`, >128 attrs, and >65536 `<use>` nodes
+    if (!(raw check_svg_security_budget(12i64, 8i64, false, false, 120i64, 4i64))) { pass 1i32; }
+    if (raw check_svg_security_budget(12i64, 8i64, true, false, 120i64, 4i64)) { pass 2i32; }
+    if (raw check_svg_security_budget(12i64, 200i64, false, false, 120i64, 4i64)) { pass 3i32; }
+    if (raw check_svg_security_budget(12i64, 8i64, false, false, 70000i64, 4i64)) { pass 4i32; }
+
+    // 2. Dash normalizer: `dasharray="0 0"` -> `-1` (none); negative `-25` mod `100` -> `+75`
+    if ((raw normalize_dash_offset_q6(0i64, 10i64, false)) != (0i64 - 1i64)) { pass 5i32; }
+    if ((raw normalize_dash_offset_q6(100i64, 0i64 - 25i64, false)) != 75i64) { pass 6i32; }
+
+    // 3. 24x24 (`1536x1536 Q26.6`) icon fitted into 48x96 (`3072x6144 Q26.6`) viewport -> scale = 2.0 (`131072 Q16.16`), tx = 0, ty = 24px (`1536 Q26.6`)
+    ViewBoxMeetQ16:vb = raw compute_viewbox_xmid_ymid_meet(0i64, 0i64, 1536i64, 1536i64, 3072i64, 6144i64);
+    if ((!vb.valid) || (vb.scale_q16 != 131072i64) || (vb.tx_q6 != 0i64) || (vb.ty_q6 != 1536i64)) { pass 7i32; }
+    // Hostile sliver viewBox at a far origin answers `valid: false` instead of trapping
+    ViewBoxMeetQ16:sliver = raw compute_viewbox_xmid_ymid_meet(16777216i64, 16777216i64, 1i64, 1i64, 16777216i64, 16777216i64);
+    if (sliver.valid) { pass 8i32; }
+
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 2i32; }
+    exit (raw nikos_proof_harness());
+};
+
+// Exit codes: nitpick-libs/PLAYBOOK.md section 3 (DriverLeak = 103 is this stack's own; the PLAYBOOK assigns none).
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};
