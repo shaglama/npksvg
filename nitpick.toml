@@ -31,6 +31,8 @@ lld-flags     = ["-static"]
 # never a git URL (BUILD_REFERENCE.md section 1). This package depends on, and must be built after:
 #   npkcompress
 #   npkimg
+# One late test program (tests/test_lucide_tabler_theme_golden.npk) imports the renderers, which are built after this
+# package; its [[test]] table is added when they can be built, not before.
 [dependencies]
 
 # Compile, link, run, exit 0. Add a table for each suite as its directory gets its first test, not before.

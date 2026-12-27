@@ -5,7 +5,7 @@ Date: 2026-12-27
 
 - **Upstream Repository**: `https://github.com/shaglama/npksvg` (skeleton commit `2afffbbc6902ec1535f2c98189442e1ec017eff2`)
 - **Ecosystem Build Tier**: `Tier 0` (Linux-only)
-- **Scope**: `26` Work Packages | `11` Frozen Interface Ports | `22` Acceptance Gates
+- **Scope**: `30` Work Packages | `14` Frozen Interface Ports | `26` Acceptance Gates
 
 ## Included Blueprints
 - `research/NPKSVG-MASTER-BLUEPRINT.md`
