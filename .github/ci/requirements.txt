@@ -1,0 +1,4 @@
+# The references that the tests compare with: wheels for CPython 3.14 on x86-64 Linux, installed with --require-hashes.
+resvg_py==0.6.0 --hash=sha256:5bc14e53f235850893796c1c25d1c0077168f067c53ff2a2349393a98ccf2a47
+numpy==2.6.0 --hash=sha256:36bd76d5de4638a9e9557e867de74853b309235e7fb4861a41ad8cc88b8c800a
+pillow==13.0.0 --hash=sha256:e91c2b1cbeae768c98752e67e717e283d68dae45717b41f2d91eaee648e37b7d

@@ -1,0 +1,299 @@
+mod:fixed_math;
+
+// Arithmetic of the whole library, without floating point: decimal numbers, sines, angles, square roots, and products and quotients that are
+// rounded once. Nothing here traps, whatever the arguments are: what doesn't fit is the nearest number that does.
+
+pub fixed int64:Q16 = 65536i64;
+pub fixed int64:Q30 = 1073741824i64;
+pub fixed int64:Q32 = 4294967296i64;
+
+// Angles are parts of a turn with 60 fractional bits, so that right angles are exact and a whole turn is a power of two.
+pub fixed int64:TURN = 1152921504606846976i64;
+pub fixed int64:QUARTER_TURN = 288230376151711744i64;
+fixed int64:HALF_TURN = 576460752303423488i64;
+fixed int64:EIGHTH_TURN = 144115188075855872i64;
+fixed int64:DEGREES_Q16 = 23592960i64;          // 360 * 65536
+
+pub fixed int64:INT64_MOST = 9223372036854775807i64;
+fixed int64:MOST = 9223372036854775807i64;
+
+pub func:abs64 = int64(int64:v) pure never fails { pass (is (v >= 0i64) : v : (is (v < -MOST) : MOST : 0i64 - v)); };
+pub func:min64 = int64(int64:a, int64:b) pure never fails { pass (is (a < b) : a : b); };
+pub func:max64 = int64(int64:a, int64:b) pure never fails { pass (is (a > b) : a : b); };
+pub func:clamp64 = int64(int64:v, int64:least, int64:most) pure never fails { pass (is (v < least) : least : (is (v > most) : most : v)); };
+
+// The nearest number of 64 bits, but never the least one, so that every result can be negated.
+pub func:narrowed = int64(int128:v) pure never fails {
+    int128:m = MOST => int128;
+    pass ((is (v > m) : m : (is (v < 0i128 - m) : 0i128 - m : v)) =>! int64);
+};
+
+// a * b / d, rounded to the nearest, halves away from zero. 0 when d is 0.
+pub func:mul_div_round = int64(int64:a, int64:b, int64:d) pure never fails {
+    int128:n = (a => int128) * (b => int128);
+    int128:m = d => int128;
+    if (m < 0i128) {
+        m = 0i128 - m;
+        n = 0i128 - n;
+    }
+    if (m <= 0i128) { pass 0i64; }
+    int128:half = m >> 1i128;
+    if (n < 0i128) { pass (raw narrowed(0i128 - ((half - n) / m))); }
+    pass (raw narrowed((n + half) / m));
+};
+
+// a * b / 2^bits for bits from 1 to 62, rounded to the nearest, halves upward.
+pub func:mul_shift_round = int64(int64:a, int64:b, int64:bits) pure never fails {
+    if ((bits < 1i64) || (bits > 62i64)) { pass 0i64; }
+    pass (raw narrowed((((a => int128) * (b => int128)) + ((1i64 << (bits - 1i64)) => int128)) >> (bits => int128)));
+};
+
+// How many bits a number that isn't negative needs.
+pub func:bit_length = int64(int64:v) pure never fails {
+    int64:n = 0i64;
+    int64:r = v;
+    if (r >= 4294967296i64) { r = r >> 32i64; n = 32i64; }
+    if (r >= 65536i64) { r = r >> 16i64; n = n + 16i64; }
+    if (r >= 256i64) { r = r >> 8i64; n = n + 8i64; }
+    if (r >= 16i64) { r = r >> 4i64; n = n + 4i64; }
+    if (r >= 4i64) { r = r >> 2i64; n = n + 2i64; }
+    if (r >= 2i64) { r = r >> 1i64; n = n + 1i64; }
+    pass (is (r > 0i64) : n + 1i64 : n);
+};
+
+// The largest whole number whose square is not above n. 0 for negative ones.
+pub func:isqrt_floor = int64(int64:n) pure never fails {
+    if (n <= 0i64) { pass 0i64; }
+    // From above, each step of Newton's comes nearer, until it doesn't.
+    int64:r = 1i64 << (((raw bit_length(n)) + 1i64) >> 1i64);
+    int64:step = 0i64;
+    while (step < 40i64) decreases (40i64 - step) {
+        if (r <= 0i64) { pass 0i64; }
+        int64:next = (r + (n / r)) >> 1i64;
+        if (next >= r) { pass r; }
+        r = next;
+        step = step + 1i64;
+    }
+    pass r;
+};
+
+// The same for a sum of two squares: the length of (x, y), rounded down. Good for lengths below 2^62.
+pub func:length_floor = int64(int64:x, int64:y) pure never fails {
+    int128:n = ((x => int128) * (x => int128)) + ((y => int128) * (y => int128));
+    int64:shift = 0i64;
+    int128:top = n;
+    while ((top >= 4611686018427387904i128) && (shift < 34i64)) decreases (34i64 - shift) {
+        top = top >> 2i128;
+        shift = shift + 1i64;
+    }
+    int64:r = raw isqrt_floor(top =>! int64);
+    if (shift == 0i64) { pass r; }
+    // The root of the upper half has 31 good bits or more, and one step gives twice as many. It is never too small.
+    int128:g = ((r + 1i64) => int128) << (shift => int128);
+    if (g <= 0i128) { pass 0i64; }
+    g = (g + (n / g)) >> 1i128;
+    int64:tries = 0i64;
+    while ((g * g > n) && (tries < 4i64)) decreases (4i64 - tries) {
+        g = g - 1i128;
+        tries = tries + 1i64;
+    }
+    pass (raw narrowed(g));
+};
+
+#[derive(Copy)]
+pub struct:SinCos = { int64:sin; int64:cos; };       // with 30 fractional bits
+
+// 2^-i for i = 0, 1, 2, ... is the tangent of these angles.
+fixed int64[40]:STEPS = [
+    144115188075855872i64, 85076163258429574i64, 44951908161305065i64, 22818290470345122i64, 11453424468330927i64, 5732295643252264i64,
+    2866847280169571i64, 1433511120421931i64, 716766496754739i64, 358384615492275i64, 179192478636968i64, 89596260679883i64, 44798133010118i64,
+    22399066838831i64, 11199533461137i64, 5599766735784i64, 2799883368544i64, 1399941684353i64, 699970842187i64, 349985421095i64, 174992710548i64,
+    87496355274i64, 43748177637i64, 21874088818i64, 10937044409i64, 5468522205i64, 2734261102i64, 1367130551i64, 683565276i64, 341782638i64,
+    170891319i64, 85445659i64, 42722830i64, 21361415i64, 10680707i64, 5340354i64, 2670177i64, 1335088i64, 667544i64, 333772i64];
+fixed int64:SHRUNK = 700114967507363238i64;     // turning by all of STEPS stretches by 2^60 / SHRUNK
+
+// Sine and cosine of an angle in turns. Multiples of a quarter are exact, the others are off by less than 2^-29.
+pub func:cordic_sin_cos_q30 = SinCos(int64:turns) pure never fails {
+    int64:t = turns & (TURN - 1i64);
+    int64:quarter = (t + EIGHTH_TURN) >> 58i64;
+    int64:z = t - (quarter << 58i64);
+    int64:x = Q30;
+    int64:y = 0i64;
+    if (z != 0i64) {
+        x = SHRUNK;
+        int64:i = 0i64;
+        while (i < 40i64) decreases (40i64 - i) {
+            int64:dx = y >> i;
+            int64:dy = x >> i;
+            if (z >= 0i64) {
+                x = x - dx;
+                y = y + dy;
+                z = z - STEPS[i];
+            } else {
+                x = x + dx;
+                y = y - dy;
+                z = z + STEPS[i];
+            }
+            i = i + 1i64;
+        }
+        x = (x + 536870912i64) >> 30i64;
+        y = (y + 536870912i64) >> 30i64;
+    }
+    quarter = quarter & 3i64;
+    if (quarter == 1i64) { pass SinCos{ sin: x, cos: 0i64 - y }; }
+    if (quarter == 2i64) { pass SinCos{ sin: 0i64 - y, cos: 0i64 - x }; }
+    if (quarter == 3i64) { pass SinCos{ sin: 0i64 - x, cos: y }; }
+    pass SinCos{ sin: y, cos: x };
+};
+
+// The angle of the direction (x, y) in turns, above -1/2 and up to 1/2, off by less than 2^-31 of a radian. (0, 0) has the angle 0.
+pub func:cordic_atan2 = int64(int64:y, int64:x) pure never fails {
+    int64:a = raw abs64(x);
+    int64:b = raw abs64(y);
+    bool:steep = (b > a);
+    int64:u = is (steep) : b : a;
+    int64:v = is (steep) : a : b;
+    int64:z = 0i64;
+    if (v != 0i64) {
+        int64:room = 59i64 - (raw bit_length(u));
+        if (room >= 0i64) {
+            u = u << room;
+            v = v << room;
+        } else {
+            u = u >> (0i64 - room);
+            v = v >> (0i64 - room);
+        }
+        int64:i = 0i64;
+        while (i < 40i64) decreases (40i64 - i) {
+            int64:du = v >> i;
+            int64:dv = u >> i;
+            if (v > 0i64) {
+                u = u + du;
+                v = v - dv;
+                z = z + STEPS[i];
+            } else {
+                u = u - du;
+                v = v + dv;
+                z = z - STEPS[i];
+            }
+            i = i + 1i64;
+        }
+        z = raw clamp64(z, 0i64, EIGHTH_TURN);
+    }
+    if (steep) { z = QUARTER_TURN - z; }
+    if (x < 0i64) { z = HALF_TURN - z; }
+    pass (is (y < 0i64) : 0i64 - z : z);
+};
+
+// Degrees with 16 fractional bits as a part of a turn, from 0 up to 1.
+pub func:turns_of_degrees = int64(int64:degrees_q16) pure never fails {
+    int64:d = degrees_q16 % DEGREES_Q16;
+    pass (raw mul_div_round(is (d < 0i64) : d + DEGREES_Q16 : d, TURN, DEGREES_Q16));
+};
+
+// Radians with 30 fractional bits of a part of a turn, and of no more than a turn.
+pub func:radians_q30 = int64(int64:turns) pure never fails {
+    pass (raw mul_shift_round(raw clamp64(turns, -TURN, TURN), 6746518852i64, 60i64));
+};
+
+#[derive(Copy)]
+pub struct:Decimal = {
+    bool:ok;            // there is a number
+    bool:big;           // it is 2^31 or more, and `value` is only the largest that there is
+    int64:value;
+    int64:next;         // the first character behind it
+};
+
+fixed int64[19]:TENS = [
+    1i64, 10i64, 100i64, 1000i64, 10000i64, 100000i64, 1000000i64, 10000000i64, 100000000i64, 1000000000i64, 10000000000i64, 100000000000i64,
+    1000000000000i64, 10000000000000i64, 100000000000000i64, 1000000000000000i64, 10000000000000000i64, 100000000000000000i64, 1000000000000000000i64];
+fixed int64:LARGEST = 2147483648i64;
+
+// m / 10^down * 2^bits, rounded to the nearest, for m below 10^18.
+func:tenths = int64(int64:m, int64:down, int64:bits) pure never fails {
+    if (down > 36i64) { pass 0i64; }
+    if ((down <= 18i64) && (m < 1073741824i64) && (bits <= 32i64)) {
+        int64:d = TENS[down];
+        if (d <= 0i64) { pass 0i64; }
+        int64:n = m << bits;
+        int64:q = n / d;
+        int64:rest = n - (q * d);
+        pass (is (rest >= d - rest) : q + 1i64 : q);
+    }
+    int64:first = raw min64(down, 18i64);
+    int128:d = (TENS[first] => int128) * (TENS[down - first] => int128);
+    if (d <= 0i128) { pass 0i64; }
+    pass (raw narrowed((((m => int128) << (bits => int128)) + (d >> 1i128)) / d));
+};
+
+// The decimal number at b[from...to], with `bits` (0 to 32) fractional bits: a sign, digits with a point among them, before or behind them, and
+// an exponent. An `e` without a number behind it doesn't belong to it. Correctly rounded for up to 18 digits. The
+// digits behind those count as 0.
+pub func:parse_decimal_fixed = Decimal(fixed uint8[]:b, int64:from, int64:to, int64:bits) pure never fails {
+    Decimal:none = Decimal{ ok: false, big: false, value: 0i64, next: from };
+    if ((from < 0i64) || (to > b.len) || (bits < 0i64) || (bits > 32i64) || (from >= to)) { pass none; }
+    int64:at = from;
+    bool:negative = (b[at] == 45u8);
+    if (negative || (b[at] == 43u8)) { at = at + 1i64; }
+    int64:m = 0i64;
+    int64:digits = 0i64;        // of m
+    int64:scale = 0i64;
+    bool:found = false;
+    bool:point = false;
+    while (at < to) decreases (to - at) {
+        uint8:c = b[at];
+        if ((c >= 48u8) && (c <= 57u8)) {
+            found = true;
+            if (digits < 18i64) {
+                m = (m * 10i64) + ((c - 48u8) => int64);
+                if (m > 0i64) { digits = digits + 1i64; }
+                if (point) { scale = scale - 1i64; }
+            } else {
+                if (!point) { scale = scale + 1i64; }
+            }
+        } else {
+            if ((c != 46u8) || point) { break; }
+            point = true;
+        }
+        at = at + 1i64;
+    }
+    if (!found) { pass none; }
+    if ((at < to) && ((b[at] == 101u8) || (b[at] == 69u8))) {
+        int64:e = at + 1i64;
+        bool:down = false;
+        if ((e < to) && ((b[e] == 45u8) || (b[e] == 43u8))) {
+            down = (b[e] == 45u8);
+            e = e + 1i64;
+        }
+        if ((e < to) && (b[e] >= 48u8) && (b[e] <= 57u8)) {
+            int64:power = 0i64;
+            while (e < to) decreases (to - e) {
+                uint8:c = b[e];
+                if ((c < 48u8) || (c > 57u8)) { break; }
+                power = raw min64((power * 10i64) + ((c - 48u8) => int64), 1000000000000i64);
+                e = e + 1i64;
+            }
+            scale = is (down) : scale - power : scale + power;
+            at = e;
+        }
+    }
+    int64:value = 0i64;
+    bool:big = false;
+    if (m > 0i64) {
+        if (scale < 0i64) {
+            value = raw tenths(m, 0i64 - scale, bits);
+        } else {
+            while ((scale > 0i64) && (m < LARGEST)) decreases scale {
+                m = m * 10i64;
+                scale = scale - 1i64;
+            }
+            value = is (m >= LARGEST) : MOST : m << bits;
+        }
+        int64:most = is (bits < 32i64) : LARGEST << bits : MOST;
+        if (value >= most) {
+            big = true;
+            value = most;
+        }
+    }
+    pass Decimal{ ok: true, big: big, value: is (negative) : 0i64 - value : value, next: at };
+};

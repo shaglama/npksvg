@@ -1,0 +1,82 @@
+mod:affine;
+
+// Maps of the plane: putting one behind another, using them, and what they do to lengths.
+use "./fixed_math.npk".*;
+use "../contracts/svg_types.npk".*;
+
+fixed int128:HALF = 34359738368i128;     // of the last bit, before a product loses AFFINE_BITS
+
+// a * p + b * q for two entries of a map and two others.
+func:row = int64(int64:a, int64:p, int64:b, int64:q) pure never fails {
+    pass (raw narrowed((((a => int128) * (p => int128)) + ((b => int128) * (q => int128)) + HALF) >> 36i128));
+};
+
+pub func:apply = Point(Affine:m, int64:x, int64:y) pure never fails {
+    pass Point{ x: raw sum(raw row(m.a, x, m.c, y), m.e), y: raw sum(raw row(m.b, x, m.d, y), m.f) };
+};
+
+// The map without its shift: where a direction goes.
+pub func:apply_direction = Point(Affine:m, int64:x, int64:y) pure never fails {
+    pass Point{ x: raw row(m.a, x, m.c, y), y: raw row(m.b, x, m.d, y) };
+};
+
+// a + b, or the nearest number that there is.
+pub func:sum = int64(int64:a, int64:b) pure never fails { pass (raw narrowed((a => int128) + (b => int128))); };
+
+// First `inner`, then `outer`.
+pub func:compose = Affine(Affine:outer, Affine:inner) pure never fails {
+    pass Affine{
+        a: raw row(outer.a, inner.a, outer.c, inner.b), b: raw row(outer.b, inner.a, outer.d, inner.b),
+        c: raw row(outer.a, inner.c, outer.c, inner.d), d: raw row(outer.b, inner.c, outer.d, inner.d),
+        e: raw sum(raw row(outer.a, inner.e, outer.c, inner.f), outer.e), f: raw sum(raw row(outer.b, inner.e, outer.d, inner.f), outer.f) };
+};
+
+pub func:shifted = Affine(int64:x, int64:y) pure never fails {
+    pass Affine{ a: AFFINE_ONE, b: 0i64, c: 0i64, d: AFFINE_ONE, e: x, f: y };
+};
+
+// a d - b c with 36 fractional bits.
+pub func:determinant = int64(Affine:m) pure never fails {
+    pass (raw narrowed((((m.a => int128) * (m.d => int128)) - ((m.b => int128) * (m.c => int128)) + HALF) >> 36i128));
+};
+
+// Whether something can be drawn with the map: it has no entry that is too large, and doesn't press everything onto a line.
+pub func:drawable = bool(Affine:m) pure never fails {
+    if (((raw abs64(m.a)) >= AFFINE_MOST) || ((raw abs64(m.b)) >= AFFINE_MOST) || ((raw abs64(m.c)) >= AFFINE_MOST) || ((raw abs64(m.d)) >= AFFINE_MOST)) { pass false; }
+    if (((raw abs64(m.e)) >= LOCAL_MOST) || ((raw abs64(m.f)) >= LOCAL_MOST)) { pass false; }
+    pass (((m.a => int128) * (m.d => int128)) != ((m.b => int128) * (m.c => int128)));
+};
+
+// The map back. IDENTITY for one that has none.
+pub func:inverse = Affine(Affine:m) pure never fails {
+    int128:det = ((m.a => int128) * (m.d => int128)) - ((m.b => int128) * (m.c => int128));      // 72 fractional bits
+    if (det == 0i128) { pass IDENTITY; }
+    Affine:r = Affine{ a: raw over(m.d, det), b: raw over(0i64 - m.b, det), c: raw over(0i64 - m.c, det), d: raw over(m.a, det), e: 0i64, f: 0i64 };
+    Point:back = raw apply_direction(r, m.e, m.f);
+    r.e = 0i64 - back.x;
+    r.f = 0i64 - back.y;
+    pass r;
+};
+
+// v / det for an entry and a determinant with 72 fractional bits.
+func:over = int64(int64:v, int128:det) pure never fails {
+    // v gets as many of these 72 bits as there is room for, and det loses the others.
+    int64:more = raw clamp64(125i64 - (raw bit_length(raw abs64(v))), 62i64, 72i64);
+    int128:n = (v => int128) << (more => int128);
+    int128:d = det;
+    if (d < 0i128) {
+        d = 0i128 - d;
+        n = 0i128 - n;
+    }
+    if (more < 72i64) { d = (d + (1i128 << ((71i64 - more) => int128))) >> ((72i64 - more) => int128); }
+    if (d <= 0i128) { pass (is (n < 0i128) : -INT64_MOST : INT64_MOST); }
+    pass (raw narrowed(is (n < 0i128) : 0i128 - (((d >> 1i128) - n) / d) : (n + (d >> 1i128)) / d));
+};
+
+// No length grows by more than this factor, which has 36 fractional bits.
+pub func:most_stretch = int64(Affine:m) pure never fails {
+    // The largest singular value: s^2 = (p + sqrt(p^2 - 4 det^2)) / 2 with p = a^2 + b^2 + c^2 + d^2. That is |(a + d, b - c)| / 2 + |(a - d, b + c)| / 2.
+    int64:turned = raw length_floor(raw sum(m.a, m.d), raw sum(m.b, 0i64 - m.c));
+    int64:mirrored = raw length_floor(raw sum(m.a, 0i64 - m.d), raw sum(m.b, m.c));
+    pass ((turned >> 1i64) + (mirrored >> 1i64) + 2i64);
+};

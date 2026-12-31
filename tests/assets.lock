@@ -1,0 +1,10 @@
+# SHA-256, source, folder below ~/.cache/npksvg/assets. tests/assets.py says how the sum is taken and fetches them.
+#
+# The tests of resvg 0.51.0 (Apache-2.0 or MIT): 1820 small files for one feature each, with the pictures that they have to give, and the fonts for them.
+f7b173f3d38da2f7261e3799827b0a10195bfab9d8594f0e54747e0395b517fb  git+https://github.com/linebender/resvg@b923c756ac3fbbbac9d456a1485bdd8158438b7f#crates/resvg/tests  resvg
+#
+# Icons: Lucide (ISC), Tabler (MIT), Codicons (CC-BY-4.0) and Material Design Icons (Apache-2.0)
+12efcb4a5565df644d4b46c353788d6be71f2f1b509bbbae5f98007e2c00fa61  https://registry.npmjs.org/lucide-static/-/lucide-static-1.97.0.tgz  lucide
+7ca21e4205e8c343968c858f82d7990d1f0cb4ed4f81586ba3411d951966925e  https://registry.npmjs.org/@tabler/icons/-/icons-3.65.0.tgz  tabler
+d77bf2ed152e82c4b81288c5271a3481c61559d1a5416593756e3b0fe8a02bf1  https://registry.npmjs.org/@vscode/codicons/-/codicons-0.0.46-24.tgz  codicons
+de92e5dc9ce46c392ab5c53aa7190b19f82b40cb48872a083f788c7e13e91fef  https://registry.npmjs.org/@mdi/svg/-/svg-7.4.47.tgz  mdi

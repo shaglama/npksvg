@@ -1,0 +1,311 @@
+mod:compiled_ir;
+
+// A compiled drawing: one row of 32-bit words without pointers, which can lie in a file, in a constant of a program, or on the heap. The words are
+// the head, whose places are below, and then the sections: records of a fixed size, or for outlines, words of any number.
+//
+// Coordinates are whole numbers in asset space: the view box begins at (0, 0), and its longer side is from 2^25 to 2^26 long. One unit of the
+// document is 2^shift of them.
+use "../geom/fixed_math.npk".*;
+use "./svg_types.npk".*;
+
+pub fixed uint32:SVG_ASSET_MAGIC = 1096173646u32;       // NPVA
+pub fixed int64:SVG_ASSET_VERSION = 1i64;
+
+// Places of the head
+pub fixed int64:AT_MAGIC = 0i64;
+pub fixed int64:AT_VERSION = 1i64;
+pub fixed int64:AT_WORDS = 2i64;            // of the whole asset
+pub fixed int64:AT_FLAGS = 3i64;
+pub fixed int64:AT_KEY = 4i64;              // XXH64 of all words behind it, in two words, the lower one first
+pub fixed int64:AT_SHIFT = 6i64;
+pub fixed int64:AT_TOLERANCE = 7i64;        // how far an outline may be from the exact one, in asset space
+pub fixed int64:AT_VIEW_BOX = 8i64;         // x, y, width, height of the document: two words each, with 24 fractional bits
+pub fixed int64:AT_SIZE = 16i64;            // the width and height that the document asks for, the same way
+pub fixed int64:AT_ASPECT = 20i64;          // see Aspect
+pub fixed int64:AT_FEATURES = 21i64;        // what the document has and the drawing doesn't: SVG_HAS_*
+pub fixed int64:AT_LAYERS = 22i64;          // how many layers and masks are inside of each other at most
+pub fixed int64:AT_EXTENT = 23i64;          // width and height of the view box in asset space
+pub fixed int64:AT_SECTIONS = 25i64;        // for each section where it begins and how many records it has
+pub fixed int64:HEAD_WORDS = 48i64;
+
+// Flags
+pub fixed int64:ASSET_HAS_IDS = 1i64;
+pub fixed int64:ASSET_SCALES = 2i64;        // some strokes keep their width at any size, and are made when the drawing is emitted
+
+#[derive(Copy)]
+pub enum:Section = {
+    Nodes;          // SvgDrawNode
+    Outlines;       // see OutlineCmd
+    Strokes;        // SvgStrokeStyle
+    Dashes;         // words: lengths with 16 fractional bits
+    Slots;          // SvgPaintSlot
+    Gradients;      // SvgGradientDef
+    Stops;          // SvgStop
+    Images;         // SvgImage
+    Names;          // of variables: where in Bytes, and how long
+    Bytes;          // words: ids, names, and the files of pictures. The count is that of bytes
+};
+pub fixed int64:SECTIONS = 10i64;
+pub fixed int64:NODE_WORDS = 12i64;
+pub fixed int64:STROKE_WORDS = 6i64;
+pub fixed int64:SLOT_WORDS = 4i64;
+pub fixed int64:GRADIENT_WORDS = 12i64;
+pub fixed int64:STOP_WORDS = 3i64;
+pub fixed int64:IMAGE_WORDS = 12i64;
+pub fixed int64:NAME_WORDS = 2i64;
+
+// The words of an outline: the number of a command, and then its points
+pub fixed int64:CMD_MOVE = 0i64;            // x, y: begins a closed shape
+pub fixed int64:CMD_LINE = 1i64;            // x, y
+pub fixed int64:CMD_QUAD = 2i64;            // a quadratic curve: x, y of its handle, x, y of its end
+pub fixed int64:CMD_CLOSE = 3i64;           // back to the last CMD_MOVE. Only lines that are stroked later can do without
+
+#[derive(Copy)]
+pub enum:SvgNodeKind = {
+    Path;               // an outline and a paint
+    Stroke;             // the middle of a line whose width doesn't depend on the size of the drawing, a paint, and a SvgStrokeStyle
+    Image;
+    ClipRect;           // from here to the PopClip that belongs to it, only what is in the box shows
+    ClipPath;           // the same with an outline
+    PopClip;
+    Layer;              // from here to its PopLayer: drawn alone, and then onto the rest with `alpha`
+    PopLayer;
+    Mask;               // from here to its EndMask: how much of what the layer has so far stays. Outside of the box, nothing does
+    EndMask;
+};
+
+#[derive(Copy)]
+pub enum:SvgPaintKind = { Slot; Gradient; };
+
+#[derive(Copy)]
+pub struct:SvgDrawNode = {
+    SvgNodeKind:kind;
+    bool:even_odd;          // the rule for what is inside of the outline
+    bool:luminance;         // a mask takes the luminance of what is drawn and its alpha, not only that
+    SvgPaintKind:paint_kind;
+    int64:paint;            // index of a slot or gradient
+    int64:alpha;            // 0 to 65536
+    int64:from;             // of the outline, in words of the section
+    int64:count;
+    Box:bounds;             // of the outline or picture, or the clip itself
+    int64:path;             // the same number for the same outline
+    int64:stroke;           // index of a SvgStrokeStyle or a SvgImage, or -1
+    int64:id_from;          // of the element that it comes from, in Bytes
+    int64:id_len;           // 0 without SvgCompileOptions.keep_ids
+};
+
+#[derive(Copy)]
+pub enum:LineCap = { Butt; Round; Square; };
+
+#[derive(Copy)]
+pub enum:LineJoin = { Miter; MiterClip; Round; Bevel; };
+
+// Lengths in pixels of the screen, with 16 fractional bits
+#[derive(Copy)]
+pub struct:SvgStrokeStyle = {
+    int64:width;
+    LineCap:cap;
+    LineJoin:join;
+    int64:miter;            // the limit, with 16 fractional bits
+    int64:dash_offset;
+    int64:dash_from;        // in the section Dashes
+    int64:dash_count;
+};
+
+#[derive(Copy)]
+pub enum:SvgSlotKind = {
+    Literal;                // `color`
+    CurrentColor;           // the colour of the text around the drawing
+    ThemeVar;               // var(--name): what the host says for `name`, and if it says nothing, `fallback`
+    None;                   // paints nothing
+};
+
+// Colours are 0xAARRGGBB and not multiplied by their alpha.
+#[derive(Copy)]
+pub struct:SvgPaintSlot = { SvgSlotKind:kind; uint32:color; int64:name; int64:fallback; };     // the fallback has a lower index, or there is none: -1
+
+#[derive(Copy)]
+pub enum:SvgSpread = { Pad; Reflect; Repeat; };
+
+// Linear: the colours go from (x0, y0) to (x1, y1). Radial: the circle around (x0, y0) that ends at (x0 + x1, y0 + y1) and (x0 + x2, y0 + y2), which may make it
+// an ellipse; the colours go from the point (fx, fy) in it, in parts of these two directions with 16 fractional bits.
+#[derive(Copy)]
+pub struct:SvgGradientDef = {
+    bool:radial;
+    SvgSpread:spread;
+    int64:x0; int64:y0;
+    int64:x1; int64:y1;
+    int64:x2; int64:y2;
+    int64:fx; int64:fy;
+    int64:stop_from;
+    int64:stop_count;
+};
+
+#[derive(Copy)]
+pub struct:SvgStop = { int64:offset; int64:slot; int64:alpha; };       // both with 16 fractional bits
+
+#[derive(Copy)]
+pub enum:SvgImageKind = { Png; Jpeg; Webp; };
+
+// The file of a picture, and where it goes: the corner of its first pixel, and the ways from there to the ends of the first row and column.
+#[derive(Copy)]
+pub struct:SvgImage = {
+    SvgImageKind:kind;
+    bool:smooth;
+    int64:w; int64:h;
+    int64:from; int64:len;      // in Bytes
+    int64:x; int64:y;
+    int64:ax; int64:ay;
+    int64:bx; int64:by;
+};
+
+// What the document has and the drawing leaves out or draws otherwise
+pub fixed int64:SVG_HAS_FILTER = 1i64;
+pub fixed int64:SVG_HAS_PATTERN = 2i64;
+pub fixed int64:SVG_HAS_FOREIGN_OBJECT = 4i64;
+pub fixed int64:SVG_HAS_ANIMATION = 8i64;
+pub fixed int64:SVG_HAS_SCRIPT = 16i64;
+pub fixed int64:SVG_HAS_BLEND_MODE = 32i64;
+pub fixed int64:SVG_HAS_LINEAR_RGB = 64i64;
+pub fixed int64:SVG_HAS_FOCAL_RADIUS = 128i64;
+pub fixed int64:SVG_HAS_OWN_VARIABLES = 256i64;     // `--name: value` in the document
+pub fixed int64:SVG_HAS_TEXT = 512i64;              // without a hook for it
+pub fixed int64:SVG_HAS_TEXT_PATH = 1024i64;
+pub fixed int64:SVG_HAS_EXTERNAL = 2048i64;         // pictures and references to other files that nobody resolved
+pub fixed int64:SVG_HAS_BAD_IMAGE = 4096i64;
+pub fixed int64:SVG_HAS_CSS_TRANSFORM = 8192i64;
+
+// Where a picture goes in a space of other proportions
+#[derive(Copy)]
+pub enum:Fit = { None; Meet; Slice; };              // stretched, as large as fits, or as small as covers it
+
+#[derive(Copy)]
+pub struct:Aspect = { Fit:fit; int64:x; int64:y; }; // 0, 1, 2 for the least, the middle and the most
+
+pub fixed Aspect:ASPECT_DEFAULT = Aspect{ fit: Fit.Meet, x: 1i64, y: 1i64 };
+
+pub func:aspect_word = int64(Aspect:a) pure never fails {
+    int64:fit = is (a.fit == Fit.None) : 0i64 : (is (a.fit == Fit.Meet) : 1i64 : 2i64);
+    pass (fit | (a.x << 4i64) | (a.y << 8i64));
+};
+
+pub func:aspect_of = Aspect(int64:word) pure never fails {
+    int64:fit = word & 3i64;
+    pass Aspect{ fit: is (fit == 0i64) : Fit.None : (is (fit == 1i64) : Fit.Meet : Fit.Slice), x: raw clamp64((word >> 4i64) & 15i64, 0i64, 2i64),
+                 y: raw clamp64((word >> 8i64) & 15i64, 0i64, 2i64) };
+};
+
+// Reading. Nothing here reads outside of the words, whatever they are: what isn't there is 0.
+
+pub func:word_at = int64(fixed uint32[]:w, int64:at) never fails { pass (is ((at >= 0i64) && (at < w.len)) : w[at] => int64 : 0i64); };
+
+pub func:signed = int64(int64:word) pure never fails { pass (is (word >= 2147483648i64) : word - 4294967296i64 : word); };
+
+pub func:signed_at = int64(fixed uint32[]:w, int64:at) never fails { pass (raw signed(raw word_at(w, at))); };
+
+pub func:long_at = int64(fixed uint32[]:w, int64:at) never fails { pass ((raw word_at(w, at)) | ((raw signed_at(w, at + 1i64)) << 32i64)); };
+
+pub func:section_from = int64(fixed uint32[]:w, Section:s) never fails { pass (raw word_at(w, AT_SECTIONS + (2i64 * (s =>! int64)))); };
+pub func:section_count = int64(fixed uint32[]:w, Section:s) never fails { pass (raw word_at(w, AT_SECTIONS + (2i64 * (s =>! int64)) + 1i64)); };
+
+pub func:svg_node = SvgDrawNode(fixed uint32[]:w, int64:i) never fails {
+    int64:at = (raw section_from(w, Section.Nodes)) + (i * NODE_WORDS);
+    int64:head = raw word_at(w, at);
+    pass SvgDrawNode{
+        kind: raw node_kind(head & 15i64), even_odd: (head & 16i64) != 0i64, luminance: (head & 32i64) != 0i64,
+        paint_kind: is ((head & 64i64) != 0i64) : SvgPaintKind.Gradient : SvgPaintKind.Slot,
+        path: head >> 8i64, from: raw word_at(w, at + 1i64), count: raw word_at(w, at + 2i64), paint: raw word_at(w, at + 3i64), alpha: raw word_at(w, at + 4i64),
+        bounds: Box{ x0: raw signed_at(w, at + 5i64), y0: raw signed_at(w, at + 6i64), x1: raw signed_at(w, at + 7i64), y1: raw signed_at(w, at + 8i64) },
+        stroke: raw signed_at(w, at + 9i64), id_from: raw word_at(w, at + 10i64), id_len: raw word_at(w, at + 11i64) };
+};
+
+func:node_kind = SvgNodeKind(int64:k) pure never fails {
+    pick (k) {
+        (0i64) { pass SvgNodeKind.Path; },
+        (1i64) { pass SvgNodeKind.Stroke; },
+        (2i64) { pass SvgNodeKind.Image; },
+        (3i64) { pass SvgNodeKind.ClipRect; },
+        (4i64) { pass SvgNodeKind.ClipPath; },
+        (5i64) { pass SvgNodeKind.PopClip; },
+        (6i64) { pass SvgNodeKind.Layer; },
+        (7i64) { pass SvgNodeKind.PopLayer; },
+        (8i64) { pass SvgNodeKind.Mask; },
+        (*)    { pass SvgNodeKind.EndMask; }
+    }
+};
+
+pub func:cap_of = LineCap(int64:k) pure never fails { pass (is (k == 0i64) : LineCap.Butt : (is (k == 1i64) : LineCap.Round : LineCap.Square)); };
+pub func:join_of = LineJoin(int64:k) pure never fails {
+    pass (is (k == 0i64) : LineJoin.Miter : (is (k == 1i64) : LineJoin.MiterClip : (is (k == 2i64) : LineJoin.Round : LineJoin.Bevel)));
+};
+
+pub func:svg_stroke_style = SvgStrokeStyle(fixed uint32[]:w, int64:i) never fails {
+    int64:at = (raw section_from(w, Section.Strokes)) + (i * STROKE_WORDS);
+    int64:kinds = raw word_at(w, at + 1i64);
+    pass SvgStrokeStyle{ width: raw word_at(w, at), cap: raw cap_of(kinds & 15i64), join: raw join_of((kinds >> 4i64) & 15i64), miter: raw word_at(w, at + 2i64),
+                         dash_offset: raw signed_at(w, at + 3i64), dash_from: raw word_at(w, at + 4i64), dash_count: raw word_at(w, at + 5i64) };
+};
+
+pub func:svg_slot = SvgPaintSlot(fixed uint32[]:w, int64:i) never fails {
+    int64:at = (raw section_from(w, Section.Slots)) + (i * SLOT_WORDS);
+    int64:kind = raw word_at(w, at);
+    pass SvgPaintSlot{
+        kind: is (kind == 0i64) : SvgSlotKind.Literal : (is (kind == 1i64) : SvgSlotKind.CurrentColor : (is (kind == 2i64) : SvgSlotKind.ThemeVar : SvgSlotKind.None)),
+        color: (raw word_at(w, at + 1i64)) =>! uint32, name: raw word_at(w, at + 2i64), fallback: raw signed_at(w, at + 3i64) };
+};
+
+pub func:svg_gradient = SvgGradientDef(fixed uint32[]:w, int64:i) never fails {
+    int64:at = (raw section_from(w, Section.Gradients)) + (i * GRADIENT_WORDS);
+    int64:head = raw word_at(w, at);
+    int64:spread = (head >> 4i64) & 15i64;
+    pass SvgGradientDef{
+        radial: (head & 1i64) != 0i64, spread: is (spread == 0i64) : SvgSpread.Pad : (is (spread == 1i64) : SvgSpread.Reflect : SvgSpread.Repeat),
+        x0: raw signed_at(w, at + 1i64), y0: raw signed_at(w, at + 2i64), x1: raw signed_at(w, at + 3i64), y1: raw signed_at(w, at + 4i64),
+        x2: raw signed_at(w, at + 5i64), y2: raw signed_at(w, at + 6i64), fx: raw signed_at(w, at + 7i64), fy: raw signed_at(w, at + 8i64),
+        stop_from: raw word_at(w, at + 9i64), stop_count: raw word_at(w, at + 10i64) };
+};
+
+pub func:svg_stop = SvgStop(fixed uint32[]:w, int64:i) never fails {
+    int64:at = (raw section_from(w, Section.Stops)) + (i * STOP_WORDS);
+    pass SvgStop{ offset: raw word_at(w, at), slot: raw word_at(w, at + 1i64), alpha: raw word_at(w, at + 2i64) };
+};
+
+pub func:svg_image = SvgImage(fixed uint32[]:w, int64:i) never fails {
+    int64:at = (raw section_from(w, Section.Images)) + (i * IMAGE_WORDS);
+    int64:head = raw word_at(w, at);
+    int64:kind = head & 15i64;
+    pass SvgImage{
+        kind: is (kind == 0i64) : SvgImageKind.Png : (is (kind == 1i64) : SvgImageKind.Jpeg : SvgImageKind.Webp), smooth: (head & 16i64) != 0i64,
+        w: raw word_at(w, at + 1i64), h: raw word_at(w, at + 2i64), from: raw word_at(w, at + 3i64), len: raw word_at(w, at + 4i64),
+        x: raw signed_at(w, at + 5i64), y: raw signed_at(w, at + 6i64), ax: raw signed_at(w, at + 7i64), ay: raw signed_at(w, at + 8i64),
+        bx: raw signed_at(w, at + 9i64), by: raw signed_at(w, at + 10i64) };
+};
+
+// A byte of the section Bytes.
+pub func:svg_byte = uint8(fixed uint32[]:w, int64:i) never fails {
+    pass (((raw word_at(w, (raw section_from(w, Section.Bytes)) + (i >> 2i64))) >> (8i64 * (i & 3i64))) & 255i64) =>! uint8;
+};
+
+// The drawing as a whole
+#[derive(Copy)]
+pub struct:SvgInfo = {
+    int64:shift;
+    int64:tolerance;
+    int64:view_x; int64:view_y; int64:view_w; int64:view_h;     // with 24 fractional bits
+    int64:width; int64:height;                                  // the size that the document asks for, the same way
+    Aspect:aspect;
+    int64:features;                                             // SVG_HAS_*
+    int64:layers;
+    int64:extent_w; int64:extent_h;                             // the view box in asset space
+    int64:nodes; int64:names;                                   // how many
+    uint64:key;                                                 // the same for the same words
+};
+
+pub func:svg_info = SvgInfo(fixed uint32[]:w) never fails {
+    pass SvgInfo{
+        shift: raw signed_at(w, AT_SHIFT), tolerance: raw word_at(w, AT_TOLERANCE),
+        view_x: raw long_at(w, AT_VIEW_BOX), view_y: raw long_at(w, AT_VIEW_BOX + 2i64), view_w: raw long_at(w, AT_VIEW_BOX + 4i64), view_h: raw long_at(w, AT_VIEW_BOX + 6i64),
+        width: raw long_at(w, AT_SIZE), height: raw long_at(w, AT_SIZE + 2i64), aspect: raw aspect_of(raw word_at(w, AT_ASPECT)),
+        features: raw word_at(w, AT_FEATURES), layers: raw word_at(w, AT_LAYERS), extent_w: raw word_at(w, AT_EXTENT), extent_h: raw word_at(w, AT_EXTENT + 1i64),
+        nodes: raw section_count(w, Section.Nodes), names: raw section_count(w, Section.Names), key: (raw long_at(w, AT_KEY)) =>! uint64 };
+};

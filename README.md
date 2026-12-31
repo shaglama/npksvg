@@ -2,7 +2,7 @@
 
 An SVG compiler for the [npkgui](https://github.com/shaglama/npkgui) stack, in [Nitpick](https://github.com/alternative-intelligence-cp/nitpick), without C libraries. It will turn SVG and SVGZ files into a compact list of filled shapes, paints and clips that a renderer can draw at any size. It draws no pixels itself.
 
-**Planned.** Nothing here can be used yet. The [execution order](https://github.com/shaglama/npkgui/blob/main/roadmap/EXECUTION-ORDER.md) shows what comes before it.
+**In work.** Nothing here can be used yet. The [execution order](https://github.com/shaglama/npkgui/blob/main/roadmap/EXECUTION-ORDER.md) shows what is done.
 
 ## What it will do
 
@@ -21,8 +21,8 @@ An SVG compiler for the [npkgui](https://github.com/shaglama/npkgui) stack, in [
 | [Phase 0](roadmap/PHASE0-CHECKLIST.md) | Where to begin |
 | `src/seed` | Small programs that pin down the riskiest arithmetic of the plan |
 
-`scripts/verify_seed.sh` builds the seed with `npkc`, runs it at `-O0` and `-O2`, and has NIKOS check it where that is installed. It
-needs Linux on x86-64 and LLVM 20.1.8.
+`scripts/ci.sh` runs every test. It needs Linux on x86-64, `npkc`, LLVM 20.1.8, Python 3.14 and NIKOS, and [npkcompress](https://github.com/shaglama/npkcompress) and
+[npkimg](https://github.com/shaglama/npkimg) next to this repository. `python3 tests/assets.py` fetches the drawings that the tests use, and `python3 tests/suite.py --references` resvg.
 
 ## License
 

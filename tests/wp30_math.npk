@@ -1,0 +1,126 @@
+mod:wp30_math;
+
+use "../src/geom/fixed_math.npk".*;
+use "./batch.npk".*;
+use "./veil.npk".*;
+use "./words.npk".*;
+
+// A case is the number of a function and its arguments, three numbers each time, or lines of text for decimals.
+func:numbers = NIL(Out->:o, int64:what, fixed uint8[]:b, int64:from, int64:to) never fails {
+    int64:at = from;
+    while (at + 24i64 <= to) decreases (to - at) {
+        int64:x = raw get64(b, at);
+        int64:y = raw get64(b, at + 8i64);
+        int64:z = raw get64(b, at + 16i64);
+        pick (what) {
+            (0i64) { drop put64(o, raw mul_div_round(x, y, z)); },
+            (1i64) { drop put64(o, raw mul_shift_round(x, y, z)); },
+            (2i64) { drop put64(o, raw isqrt_floor(x)); },
+            (3i64) { drop put64(o, raw length_floor(x, y)); },
+            (4i64) {
+                SinCos:r = raw cordic_sin_cos_q30(x);
+                drop put64(o, r.sin);
+                drop put64(o, r.cos);
+            },
+            (5i64) { drop put64(o, raw cordic_atan2(x, y)); },
+            (6i64) { drop put64(o, raw turns_of_degrees(x)); },
+            (7i64) { drop put64(o, raw radians_q30(x)); },
+            (8i64) { drop put64(o, raw bit_length(x)); },
+            (*)    { drop put64(o, raw abs64(x)); drop put64(o, raw min64(x, y)); drop put64(o, raw max64(x, y)); }
+        }
+        at = at + 24i64;
+    }
+    pass NIL;
+};
+
+func:decimals = NIL(Out->:o, fixed uint8[]:b, int64:from, int64:to, int64:bits) never fails {
+    int64:at = from;
+    while (at < to) decreases (to - at) {
+        int64:end_of_line = at;
+        while ((end_of_line < to) && (b[end_of_line] != 10u8)) decreases (to - end_of_line) { end_of_line = end_of_line + 1i64; }
+        Decimal:d = raw parse_decimal_fixed(b, at, end_of_line, bits);
+        drop put64(o, d.value);
+        drop put64(o, ((d.next - at) * 4i64) + (is (d.big) : 2i64 : 0i64) + (is (d.ok) : 1i64 : 0i64));
+        at = end_of_line + 1i64;
+    }
+    pass NIL;
+};
+
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    Out:o = raw out_make();
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        o.n = 0i64;
+        if (c.n[0i64] == 100i64) { drop decimals(@o, b, c.from, c.to, c.n[1i64]); } else { drop numbers(@o, c.n[0i64], b, c.from, c.to); }
+        drop answer(0i64, 0i64, 0i64, 0i64, o.bytes[0i64...o.n]);
+        at = c.to;
+    }
+    pass NIL;
+};
+
+pub func:proof_products = int32() never fails {
+    int64:a = raw veil_any(5i64);
+    int64:b = raw veil_any(7i64);
+    int64:d = raw veil_any(3i64);
+    discard(raw mul_div_round(a, b, d));
+    discard(raw mul_shift_round(a, b, raw veil_int(3i64, -3i64, 99i64)));
+    discard(raw turns_of_degrees(b));
+    discard(raw radians_q30(a));
+    pass 0i32;
+};
+
+pub func:proof_roots = int32() never fails {
+    int64:a = raw veil_any(5i64);
+    discard(raw isqrt_floor(a));
+    discard(raw length_floor(a, raw veil_any(7i64)));
+    pass 0i32;
+};
+
+pub func:proof_angles = int32() never fails {
+    int64:a = raw veil_any(5i64);
+    int64:b = raw veil_any(7i64);
+    discard(raw cordic_sin_cos_q30(a));
+    discard(raw cordic_atan2(a, b));
+    pass 0i32;
+};
+
+pub func:proof_decimals = int32() never fails {
+    buffer:text = buffer_new(24i64);
+    drop veil_bytes(text[0i64...24i64]);
+    int64:from = raw veil_int(0i64, -3i64, 30i64);
+    discard(raw parse_decimal_fixed(text[0i64...24i64], from, raw veil_int(9i64, -3i64, 30i64), raw veil_int(16i64, -2i64, 40i64)));
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len > 1i64) {
+        drop run(raw arg(argv, 1i64));
+        exit 0i32;
+    }
+    int32:r = (raw proof_products()) + (raw proof_roots()) + (raw proof_angles()) + (raw proof_decimals());
+    exit r;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

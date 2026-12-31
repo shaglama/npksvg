@@ -1,0 +1,110 @@
+mod:wp01_contracts;
+
+use "../src/contracts/svg_types.npk".*;
+use "../src/contracts/compiled_ir.npk".*;
+use "../src/geom/affine.npk".*;
+use "../src/geom/fixed_math.npk".*;
+use "./batch.npk".*;
+use "./veil.npk".*;
+use "./words.npk".*;
+
+func:map_at = Affine(fixed uint8[]:b, int64:at) never fails {
+    pass Affine{ a: raw get64(b, at), b: raw get64(b, at + 8i64), c: raw get64(b, at + 16i64), d: raw get64(b, at + 24i64), e: raw get64(b, at + 32i64), f: raw get64(b, at + 40i64) };
+};
+
+func:put_map = NIL(Out->:o, Affine:m) never fails {
+    drop put64(o, m.a); drop put64(o, m.b); drop put64(o, m.c); drop put64(o, m.d); drop put64(o, m.e); drop put64(o, m.f);
+    pass NIL;
+};
+
+// Rows of two maps and a point: their product, the map back of the first, where the first takes the point, its determinant, and how far it stretches.
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    Out:o = raw out_make();
+    Case:c = raw case_at(b, 0i64);
+    int64:at = c.from;
+    while (at + 112i64 <= c.to) decreases (c.to - at) {
+        Affine:m = raw map_at(b, at);
+        Affine:n = raw map_at(b, at + 48i64);
+        int64:x = raw get64(b, at + 96i64);
+        int64:y = raw get64(b, at + 104i64);
+        drop put_map(@o, raw compose(m, n));
+        drop put_map(@o, raw inverse(m));
+        Point:p = raw apply(m, x, y);
+        drop put64(@o, p.x);
+        drop put64(@o, p.y);
+        drop put64(@o, raw determinant(m));
+        drop put64(@o, raw most_stretch(m));
+        drop put64(@o, is (raw drawable(m)) : 1i64 : 0i64);
+        at = at + 112i64;
+    }
+    drop answer(0i64, 0i64, 0i64, 0i64, o.bytes[0i64...o.n]);
+    pass NIL;
+};
+
+func:some_map = Affine() never fails {
+    pass Affine{ a: raw veil_any(AFFINE_ONE), b: raw veil_any(3i64), c: raw veil_any(4i64), d: raw veil_any(AFFINE_ONE), e: raw veil_any(6i64), f: raw veil_any(7i64) };
+};
+
+pub func:proof_maps = int32() never fails {
+    Affine:m = raw some_map();
+    Affine:n = raw compose(m, raw some_map());
+    discard(raw inverse(n));
+    discard(raw apply(n, raw veil_any(8i64), raw veil_any(9i64)));
+    discard(raw determinant(m));
+    discard(raw most_stretch(m));
+    discard(raw drawable(m));
+    pass 0i32;
+};
+
+// Words that are no asset: nothing reads outside of them.
+pub func:proof_words = int32() never fails {
+    uint32[8]:w = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32];
+    int64:i = raw veil_int(1i64, -9i64, 100000i64);
+    int64:k = 0i64;
+    while (k < 8i64) decreases (8i64 - k) { w[k] = ((raw veil_any(k)) & 4294967295i64) =>! uint32; k = k + 1i64; }
+    fixed uint32[]:s = w[0i64...8i64];
+    discard(raw svg_node(s, i)); discard(raw svg_stroke_style(s, i)); discard(raw svg_slot(s, i)); discard(raw svg_gradient(s, i));
+    discard(raw svg_stop(s, i)); discard(raw svg_image(s, i)); discard(raw svg_info(s)); discard(raw svg_byte(s, i));
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len > 1i64) {
+        drop run(raw arg(argv, 1i64));
+        exit 0i32;
+    }
+    int64:y = 0i64;
+    while (y < 3i64) decreases (3i64 - y) {
+        Aspect:a = raw aspect_of(raw aspect_word(Aspect{ fit: Fit.Slice, x: 2i64, y: y }));
+        if ((a.fit != Fit.Slice) || (a.x != 2i64) || (a.y != y)) { exit 1i32; }
+        y = y + 1i64;
+    }
+    Aspect:d = raw aspect_of(raw aspect_word(ASPECT_DEFAULT));
+    if ((d.fit != Fit.Meet) || (d.x != 1i64) || (d.y != 1i64)) { exit 2i32; }
+    uint32[2]:two = [4294967295u32, 4294967295u32];
+    if (((raw long_at(two[0i64...2i64], 0i64)) != -1i64) || ((raw signed_at(two[0i64...2i64], 1i64)) != -1i64) || ((raw word_at(two[0i64...2i64], 2i64)) != 0i64)) { exit 3i32; }
+    exit (raw proof_maps()) + (raw proof_words());
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};
