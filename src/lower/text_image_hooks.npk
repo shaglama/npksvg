@@ -1,0 +1,333 @@
+mod:text_image_hooks;
+
+// What the library asks its caller for: the outlines of text, and the files of pictures that aren't in the document. And what it does itself with both: where the parts of a
+// text go, and data: URIs.
+use "../contracts/compiled_ir.npk".*;
+use "../contracts/svg_types.npk".*;
+use "../geom/fixed_math.npk".*;
+use "../geom/path_arc_parser.npk".{PathCmd};
+use "../style/cascade_defs.npk".*;
+use "../style/css_color_vars.npk".*;
+use "../xml/names.npk".*;
+use "../xml/xml_tokenizer.npk".*;
+
+// A piece of text that is shaped at once: one style, one line, no jumps in it. Lengths have 24 fractional bits.
+#[derive(Copy)]
+pub struct:SvgTextRun = {
+    int64:font_size;
+    int64:font_weight;          // 1 to 1000
+    FontStyle:font_style;
+    int64:font_stretch;         // percent
+    bool:small_caps;
+    bool:right_to_left;
+    int64:letter_spacing;
+    int64:word_spacing;
+};
+
+// How long a run is, and how far its line reaches above and below the baseline.
+#[derive(Copy)]
+pub struct:SvgRunSize = { bool:ok; int64:advance; int64:ascent; int64:descent; };
+pub fixed SvgRunSize:NO_RUN = SvgRunSize{ ok: false, advance: 0i64, ascent: 0i64, descent: 0i64 };
+
+pub trait:SvgHooks = {
+    // Puts the outline of `text`, in UTF-8, behind those in `out`: from (0, 0) on to the right, y downward, with the lines and curves of a path. `family` is the value of
+    // font-family. Not ok when there is no font for it.
+    func:text_outline = SvgRunSize(Self->:self, SvgTextRun:run, fixed uint8[]:text, fixed uint8[]:family, List<PathCmd>->:out) never fails;
+    // Puts the bytes behind an href that is no data: URI into `out`. False when they are not to be had. The library itself opens no file and no connection.
+    func:resolve_href = bool(Self->:self, fixed uint8[]:href, List<uint8>->:out) never fails;
+};
+
+// Text isn't drawn, and nothing is loaded.
+pub struct:NoHooks = { bool:unused; };
+pub func:no_hooks = NoHooks() never fails { pass NoHooks{ unused: false }; };
+
+impl:NoHooks:SvgHooks = {
+    func:text_outline = SvgRunSize(NoHooks->:self, SvgTextRun:run, fixed uint8[]:text, fixed uint8[]:family, List<PathCmd>->:out) never fails {
+        if (self.unused && (run.font_size < 0i64) && (text.len + family.len + out.count < 0i64)) { pass NO_RUN; }
+        pass NO_RUN;
+    };
+    func:resolve_href = bool(NoHooks->:self, fixed uint8[]:href, List<uint8>->:out) never fails {
+        if (self.unused && (href.len + out.count < 0i64)) { pass false; }
+        pass false;
+    };
+};
+
+// --- Pictures
+
+#[derive(Copy)]
+pub enum:DataKind = { None; Svg; Raster; };
+
+#[derive(Copy)]
+pub struct:DataUri = { DataKind:kind; bool:base64; int64:from; };       // where the data begins
+
+// What an href is that begins with data:. Raster for any kind of picture but SVG: their first bytes say more than their name.
+pub func:parse_data_uri = DataUri(fixed uint8[]:b, int64:from, int64:to) never fails {
+    DataUri:none = DataUri{ kind: DataKind.None, base64: false, from: to };
+    if (!(raw begins(b, from, to, "data:"))) { pass none; }
+    int64:comma = from + 5i64;
+    while (comma < to) decreases (to - comma) {
+        if (b[comma] == 44u8) { break; }
+        comma = comma + 1i64;
+    }
+    if (comma >= to) { pass none; }
+    bool:base64 = false;
+    if (comma - from >= 12i64) { base64 = raw begins(b, comma - 7i64, comma, ";base64"); }
+    bool:svg = raw begins(b, from + 5i64, comma, "image/svg");
+    pass DataUri{ kind: is (svg) : DataKind.Svg : DataKind.Raster, base64: base64, from: comma + 1i64 };
+};
+
+func:sixbits = int64(uint8:c) pure never fails {
+    if ((c >= 65u8) && (c <= 90u8)) { pass (c - 65u8) => int64; }
+    if ((c >= 97u8) && (c <= 122u8)) { pass ((c - 97u8) => int64) + 26i64; }
+    if ((c >= 48u8) && (c <= 57u8)) { pass ((c - 48u8) => int64) + 52i64; }
+    if ((c == 43u8) || (c == 45u8)) { pass 62i64; }
+    if ((c == 47u8) || (c == 95u8)) { pass 63i64; }
+    pass -1i64;
+};
+
+// Puts the bytes that b[from...to] stands for behind those in `out`: base64 with white space anywhere, or text with %XX. False for one with an error.
+pub func:decode_data = bool(fixed uint8[]:b, int64:from, int64:to, bool:base64, List<uint8>->:out) never fails {
+    int64:i = from;
+    int64:held = 0i64;
+    int64:bits = 0i64;
+    int64:digits = 0i64;
+    bool:over = false;
+    while (i < to) decreases (to - i) {
+        uint8:c = b[i];
+        if (!base64) {
+            if ((c == 37u8) && (i + 2i64 < to)) {
+                int64:h = raw hex(b[i + 1i64]);
+                int64:l = raw hex(b[i + 2i64]);
+                if ((h < 0i64) || (l < 0i64)) { pass false; }
+                drop list_push(out, ((h << 4i64) | l) =>! uint8);
+                i = i + 2i64;
+            } else { drop list_push(out, c); }
+        }
+        else if (c == 61u8) { over = true; }
+        else if (!((c == 32u8) || (c == 10u8) || (c == 13u8) || (c == 9u8))) {
+            int64:v = raw sixbits(c);
+            if ((v < 0i64) || over) { pass false; }
+            held = ((held << 6i64) | v) & 65535i64;
+            bits = bits + 6i64;
+            digits = digits + 1i64;
+            if (bits >= 8i64) {
+                bits = bits - 8i64;
+                drop list_push(out, ((held >> bits) & 255i64) =>! uint8);
+            }
+        }
+        i = i + 1i64;
+    }
+    // One digit alone is no byte
+    pass ((!base64) || ((digits & 3i64) != 1i64));
+};
+
+func:hex = int64(uint8:c) pure never fails {
+    if ((c >= 48u8) && (c <= 57u8)) { pass (c - 48u8) => int64; }
+    if ((c >= 97u8) && (c <= 102u8)) { pass (c - 87u8) => int64; }
+    if ((c >= 65u8) && (c <= 70u8)) { pass (c - 55u8) => int64; }
+    pass -1i64;
+};
+
+// --- Text
+
+// Runs of a text, laid out: path[from...to] of its outline is where it belongs.
+#[derive(Copy)]
+pub struct:PlacedRun = { int64:style; int64:from; int64:to; };
+
+#[derive(Copy)]
+struct:TextChar = { int64:from; int64:style; bool:jump_x; bool:jump_y; int64:x; int64:y; int64:dx; int64:dy; };    // where it is in `chars`, and what x, y, dx and dy say for it
+
+// An element inside of a text whose children are being read
+#[derive(Copy)]
+struct:TextLevel = { int64:next; int64:style; int64:count; int64[4]:from; int64[4]:len; };      // how many characters it has had, and its lists of x, y, dx and dy
+
+pub struct:TextLayout = {
+    List<uint8>:chars;
+    List<TextChar>:marks;
+    List<TextLevel>:levels;
+    List<int64>:numbers;
+    List<PathCmd>:outline;
+    List<PlacedRun>:runs;
+};
+
+pub func:text_layout = TextLayout() never fails {
+    pass TextLayout{ chars: raw list_init::<uint8>(64i64), marks: raw list_init::<TextChar>(16i64), levels: raw list_init::<TextLevel>(4i64), numbers: raw list_init::<int64>(8i64),
+                     outline: raw list_init::<PathCmd>(8i64), runs: raw list_init::<PlacedRun>(4i64) };
+};
+
+func:clear_layout = NIL(TextLayout->:t) never fails {
+    t.chars = raw list_init::<uint8>(64i64);
+    t.marks = raw list_init::<TextChar>(16i64);
+    t.numbers = raw list_init::<int64>(8i64);
+    t.outline = raw list_init::<PathCmd>(8i64);
+    t.runs = raw list_init::<PlacedRun>(4i64);
+    while (t.levels.count > 0i64) decreases t.levels.count { discard(raw list_pop(@t.levels)); }
+    pass NIL;
+};
+
+// Reads the list of lengths of an attribute into t.numbers. How many there are up to an error.
+func:read_lengths = int64(SvgWork->:w, TextLayout->:t, int64:element, int64:name, int64:font_size, int64:whole) never fails {
+    int64:a = raw attribute_of(@w.xml, element, name);
+    if (a < 0i64) { pass 0i64; }
+    int64:used = w.text.used;
+    int64:i = (raw trimmed(w.text.bytes[0i64...used], w.xml.attrs[a].from, w.xml.attrs[a].to)).from;
+    int64:to = w.xml.attrs[a].to;
+    int64:n = 0i64;
+    while (i < to) decreases (to - i) {
+        LengthAt:l = raw length_at(w.text.bytes[0i64...used], i, to);
+        if ((!l.length.ok) || (l.next <= i)) { break; }
+        drop list_push(@t.numbers, raw length_in(l.length, font_size, whole));
+        n = n + 1i64;
+        i = (raw trimmed(w.text.bytes[0i64...used], l.next, to)).from;
+        if (i < to) { if (w.text.bytes[i] == 44u8) { i = (raw trimmed(w.text.bytes[0i64...used], i + 1i64, to)).from; } }
+    }
+    pass n;
+};
+
+func:open_level = NIL(SvgWork->:w, TextLayout->:t, int64:element, int64:style, int64:view_w, int64:view_h) never fails {
+    TextLevel:v = TextLevel{ next: w.xml.nodes[element].first, style: style, count: 0i64, from: [0i64, 0i64, 0i64, 0i64], len: [0i64, 0i64, 0i64, 0i64] };
+    int64:font = w.styles[style].font_size;
+    int64[4]:names = [ATTR_X, ATTR_Y, ATTR_DX, ATTR_DY];
+    int64:k = 0i64;
+    while (k < 4i64) decreases (4i64 - k) {
+        v.from[k] = t.numbers.count;
+        v.len[k] = raw read_lengths(w, t, element, names[k], font, is ((k & 1i64) == 0i64) : view_w : view_h);
+        k = k + 1i64;
+    }
+    drop list_push(@t.levels, v);
+    pass NIL;
+};
+
+// The value of one of the four lists for the next character: that of the innermost element that has one.
+func:level_value = int64(TextLayout->:t, int64:k, int64:otherwise) never fails {
+    int64:i = t.levels.count;
+    while (i > 0i64) decreases i {
+        i = i - 1i64;
+        TextLevel:v = t.levels[i];
+        if (v.count < v.len[k]) { pass t.numbers[v.from[k] + v.count]; }
+    }
+    pass otherwise;
+};
+
+fixed int64:NO_VALUE = -9223372036854775807i64;
+
+func:add_character = NIL(TextLayout->:t, int64:from, int64:style) never fails {
+    int64:x = raw level_value(t, 0i64, NO_VALUE);
+    int64:y = raw level_value(t, 1i64, NO_VALUE);
+    drop list_push(@t.marks, TextChar{ from: from, style: style, jump_x: x != NO_VALUE, jump_y: y != NO_VALUE, x: x, y: y, dx: raw level_value(t, 2i64, 0i64), dy: raw level_value(t, 3i64, 0i64) });
+    int64:i = 0i64;
+    while (i < t.levels.count) decreases (t.levels.count - i) { t.levels[i].count = t.levels[i].count + 1i64; i = i + 1i64; }
+    pass NIL;
+};
+
+// Collects the characters of a text element, with white space as xml:space says. False when there are more than `most`.
+func:collect_text = bool(SvgWork->:w, TextLayout->:t, int64:element, int64:style, int64:view_w, int64:view_h, int64:most) never fails {
+    drop open_level(w, t, element, style, view_w, view_h);
+    bool:space = true;              // the last character was one, or there is none: another one doesn't count
+    while (t.levels.count > 0i64) unbounded {
+        int64:top = t.levels.count - 1i64;
+        int64:node = t.levels[top].next;
+        if (node < 0i64) {
+            discard(raw list_pop(@t.levels));
+            continue;
+        }
+        XmlNode:n = w.xml.nodes[node];
+        t.levels[top].next = n.next;
+        int64:around = t.levels[top].style;
+        if (n.tag == TEXT_NODE) {
+            bool:keep = w.styles[around].preserve_space;
+            int64:i = n.from;
+            while (i < n.to) decreases (n.to - i) {
+                uint8:c = w.text.bytes[i];
+                int64:len = is (c < 128u8) : 1i64 : (is (c < 224u8) : 2i64 : (is (c < 240u8) : 3i64 : 4i64));
+                bool:blank = ((c == 32u8) || (c == 9u8) || (c == 10u8) || (c == 13u8));
+                if (!(blank && (!keep) && space)) {
+                    if (t.marks.count >= most) { pass false; }
+                    drop add_character(t, t.chars.count, around);
+                    int64:k = 0i64;
+                    while (k < len) decreases (len - k) { drop list_push(@t.chars, is (blank) : 32u8 : w.text.bytes[i + k]); k = k + 1i64; }
+                    space = (blank && (!keep));
+                }
+                i = i + len;
+            }
+        }
+        else if ((n.tag == TAG_TSPAN) || (n.tag == TAG_A)) {
+            int64:inner = raw style_of(w, node, around);
+            if (w.styles[inner].shown) { drop open_level(w, t, node, inner, view_w, view_h); }
+        }
+        else if (n.tag == TAG_TEXT_PATH) { w.features = w.features | SVG_HAS_TEXT_PATH; }
+        if (w.status.code != SvgError.None) { pass true; }
+    }
+    // A space at the very end doesn't count either
+    if (space && (t.marks.count > 0i64)) {
+        TextChar:c = t.marks[t.marks.count - 1i64];
+        if (!w.styles[c.style].preserve_space) {
+            discard(raw list_pop(@t.marks));
+            while (t.chars.count > c.from) decreases (t.chars.count - c.from) { discard(raw list_pop(@t.chars)); }
+        }
+    }
+    pass true;
+};
+
+// Lays out a text element. t.runs and t.outline are the result. False when the text is longer than `most`.
+pub func:lay_out_text<H: SvgHooks> = bool(SvgWork->:w, TextLayout->:t, H->:hooks, int64:element, int64:style, int64:view_w, int64:view_h, int64:most) never fails {
+    drop clear_layout(t);
+    if (!(raw collect_text(w, t, element, style, view_w, view_h, most))) { pass false; }
+    int64:n = t.marks.count;
+    int64:x = 0i64;
+    int64:y = 0i64;
+    int64:i = 0i64;
+    int64:chunk = 0i64;             // the first run since the last place that was given for x or y
+    int64:chunk_x = 0i64;
+    while (i < n) decreases (n - i) {
+        TextChar:c = t.marks[i];
+        if (((c.jump_x || c.jump_y)) && (i > 0i64)) {
+            drop anchor(w, t, chunk, x - chunk_x);
+            chunk = t.runs.count;
+        }
+        if (c.jump_x) { x = c.x; }
+        if (c.jump_y) { y = c.y; }
+        if (c.jump_x || c.jump_y || (i == 0i64)) { chunk_x = x; }
+        x = raw clamp64(x + c.dx, 0i64 - LOCAL_MOST, LOCAL_MOST);
+        y = raw clamp64(y + c.dy, 0i64 - LOCAL_MOST, LOCAL_MOST);
+        // Up to the next character with a style or a place of its own
+        int64:stop = i + 1i64;
+        while (stop < n) decreases (n - stop) {
+            TextChar:d = t.marks[stop];
+            if ((d.style != c.style) || d.jump_x || d.jump_y || (d.dx != 0i64) || (d.dy != 0i64)) { break; }
+            stop = stop + 1i64;
+        }
+        int64:to = is (stop < n) : t.marks[stop].from : t.chars.count;
+        Style:s = w.styles[c.style];
+        SvgTextRun:run = SvgTextRun{ font_size: s.font_size, font_weight: s.font_weight, font_style: s.font_style, font_stretch: s.font_stretch, small_caps: s.small_caps,
+                                     right_to_left: s.right_to_left, letter_spacing: s.letter_spacing, word_spacing: s.word_spacing };
+        int64:first = t.outline.count;
+        SvgRunSize:size = NO_RUN;
+        if (s.font_size > 0i64) { size = raw hooks.text_outline(run, t.chars[c.from...to], w.text.bytes[s.family.from...s.family.to], @t.outline); }
+        if (size.ok) {
+            int64:k = first;
+            while (k < t.outline.count) decreases (t.outline.count - k) { t.outline[k] = raw moved(t.outline[k], x, y - s.baseline_shift); k = k + 1i64; }
+            drop list_push(@t.runs, PlacedRun{ style: c.style, from: first, to: t.outline.count });
+            x = raw clamp64(x + size.advance, 0i64 - LOCAL_MOST, LOCAL_MOST);
+        } else { w.features = w.features | SVG_HAS_TEXT; }
+        i = stop;
+    }
+    drop anchor(w, t, chunk, x - chunk_x);
+    pass true;
+};
+
+pub func:moved = PathCmd(PathCmd:c, int64:x, int64:y) pure never fails {
+    pass PathCmd{ verb: c.verb, x1: c.x1 + x, y1: c.y1 + y, x2: c.x2 + x, y2: c.y2 + y, x: c.x + x, y: c.y + y };
+};
+
+// Moves the runs from `first` on, which are `len` long together, so that their beginning, middle or end is at their place.
+func:anchor = NIL(SvgWork->:w, TextLayout->:t, int64:first, int64:len) never fails {
+    if (first >= t.runs.count) { pass NIL; }
+    TextAnchor:how = w.styles[t.runs[first].style].anchor;
+    if (w.styles[t.runs[first].style].right_to_left) { how = is (how == TextAnchor.Start) : TextAnchor.End : (is (how == TextAnchor.End) : TextAnchor.Start : how); }
+    int64:back = is (how == TextAnchor.Start) : 0i64 : (is (how == TextAnchor.Middle) : len / 2i64 : len);
+    if (back == 0i64) { pass NIL; }
+    int64:i = t.runs[first].from;
+    while (i < t.outline.count) decreases (t.outline.count - i) { t.outline[i] = raw moved(t.outline[i], 0i64 - back, 0i64); i = i + 1i64; }
+    pass NIL;
+};

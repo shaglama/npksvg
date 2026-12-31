@@ -1,0 +1,238 @@
+mod:npksvgc_cli;
+
+// npksvgc puts SVG files into one pack, which a program opens without parsing anything. A drawing is found under the name of its file without the folder and the ending.
+use "../src/api/npksvg_api.npk".*;
+use "./files.npk".*;
+
+func:usage = int32() never fails {
+    drop say(STDERR, "npksvgc FILE.svg... -o PACK.npksvgb   puts SVG files, packed or not, into one pack");
+    drop say(STDERR, "  --emit-npk FILE.npk   writes a Nitpick module with the pack as a constant, too");
+    drop say(STDERR, "  --mod NAME            is what that module is called (icon_pack)");
+    drop say(STDERR, "  --max-render-extent N is the largest size in pixels at which one is drawn (4096)");
+    drop say(STDERR, "  --keep-ids            keeps the ids of elements, for hit tests");
+    drop say(STDERR, "No file is overwritten.");
+    pass 2i32;
+};
+
+func:is_same = bool(string:a, string:b) never fails {
+    fixed uint8[]:p = string_bytes(a);
+    fixed uint8[]:q = string_bytes(b);
+    if (p.len != q.len) { pass false; }
+    int64:i = 0i64;
+    while (i < p.len) decreases (p.len - i) {
+        if (p[i] != q[i]) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+func:error_name = string(SvgError:e) never fails {
+    pick (e) {
+        (SvgError.None)                { pass "no error"; },
+        (SvgError.ForbiddenXml)        { pass "a document type with declarations, or an inclusion"; },
+        (SvgError.BudgetExceeded)      { pass "too large or too deep"; },
+        (SvgError.CompressionBomb)     { pass "unpacks to too much"; },
+        (SvgError.BadCompression)      { pass "damaged gzip data"; },
+        (SvgError.UnsupportedEncoding) { pass "neither UTF-8 nor ISO-8859-1"; },
+        (SvgError.MalformedXml)        { pass "malformed XML"; },
+        (SvgError.NotSvg)              { pass "not an SVG document"; },
+        (SvgError.NoSuchElement)       { pass "no such element"; },
+        (SvgError.BadAsset)            { pass "not a good asset"; },
+        (*)                            { pass "no room"; }
+    }
+};
+
+func:complain = NIL(string:name, string:what) never fails {
+    drop say(STDERR, string_concat(string_concat("npksvgc: ", name), string_concat(": ", what)));
+    pass NIL;
+};
+
+// The name of a file without its folder and its ending.
+#[derive(Copy)]
+struct:Part = { int64:from; int64:to; };
+
+func:base_name = Part(fixed uint8[]:path) never fails {
+    int64:from = 0i64;
+    int64:i = 0i64;
+    while (i < path.len) decreases (path.len - i) { if (path[i] == 47u8) { from = i + 1i64; } i = i + 1i64; }
+    int64:to = path.len;
+    i = from + 1i64;
+    while (i < path.len) decreases (path.len - i) { if (path[i] == 46u8) { to = i; } i = i + 1i64; }
+    pass Part{ from: from, to: to };
+};
+
+struct:TextOut = { buffer:bytes; int64:n; };
+
+func:room = NIL(TextOut->:t, int64:n) never fails {
+    if (t.n + n > t.bytes.len) {
+        buffer:more = buffer_new((2i64 * t.bytes.len) + n);
+        int64:i = 0i64;
+        while (i < t.n) decreases (t.n - i) { more[i] = t.bytes[i]; i = i + 1i64; }
+        t.bytes = move(more);
+    }
+    pass NIL;
+};
+
+func:put_text = NIL(TextOut->:t, string:s) never fails {
+    fixed uint8[]:b = string_bytes(s);
+    drop room(t, b.len);
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { t.bytes[t.n + i] = b[i]; i = i + 1i64; }
+    t.n = t.n + b.len;
+    pass NIL;
+};
+
+func:put_byte = NIL(TextOut->:t, int64:v) never fails {
+    drop room(t, 1i64);
+    t.bytes[t.n] = (v & 255i64) =>! uint8;
+    t.n = t.n + 1i64;
+    pass NIL;
+};
+
+func:put_number = NIL(TextOut->:t, int64:v) never fails {
+    int64:unit_of = 1i64;
+    while (v / unit_of >= 10i64) decreases (v / unit_of) { unit_of = unit_of * 10i64; }
+    while (unit_of > 0i64) decreases unit_of {
+        drop put_byte(t, 48i64 + ((v / unit_of) % 10i64));
+        unit_of = unit_of / 10i64;
+    }
+    pass NIL;
+};
+
+func:put_line_end = NIL(TextOut->:t) never fails { drop put_byte(t, 10i64); pass NIL; };
+
+func:save = bool(string:path, TextOut->:t) never fails {
+    if (raw save_file(path, t.bytes[0i64...t.n])) { pass true; }
+    drop complain(path, "can't be written, or is there already");
+    pass false;
+};
+
+func:text_out = TextOut() never fails { pass TextOut{ bytes: buffer_new(65536i64), n: 0i64 }; };
+
+func:run = int32(cstring[]:argv) never fails {
+    SvgCompileOptions:options = raw svg_options();
+    int64:pack_at = 0i64;
+    int64:module_at = 0i64;
+    int64:mod_at = 0i64;
+    List<int64>:files = raw list_init::<int64>(64i64);
+    int64:i = 1i64;
+    while (i < argv.len) decreases (argv.len - i) {
+        string:a = raw arg(argv, i);
+        bool:more = (i + 1i64 < argv.len);
+        if (raw is_same(a, "--keep-ids")) { options.keep_ids = true; }
+        else if (more && (raw is_same(a, "-o"))) { i = i + 1i64; pack_at = i; }
+        else if (more && (raw is_same(a, "--emit-npk"))) { i = i + 1i64; module_at = i; }
+        else if (more && (raw is_same(a, "--mod"))) { i = i + 1i64; mod_at = i; }
+        else if (more && (raw is_same(a, "--max-render-extent"))) {
+            i = i + 1i64;
+            options.max_render_extent_px = raw number(raw arg(argv, i));
+            if ((options.max_render_extent_px < 1i64) || (options.max_render_extent_px > 1048576i64)) { pass (raw usage()); }
+        }
+        else {
+            fixed uint8[]:b = string_bytes(a);
+            if (b.len == 0i64) { pass (raw usage()); }
+            if (b[0i64] == 45u8) { pass (raw usage()); }
+            drop list_push(@files, i);
+        }
+        i = i + 1i64;
+    }
+    if ((files.count == 0i64) || ((pack_at == 0i64) && (module_at == 0i64))) { pass (raw usage()); }
+
+    SvgPackBuilder:pack = raw svg_pack_builder();
+    NoHooks:hooks = raw no_hooks();
+    int64:bad = 0i64;
+    i = 0i64;
+    while (i < files.count) decreases (files.count - i) {
+        string:path = raw arg(argv, files[i]);
+        FileBytes:f = raw load_file(raw arg(argv, files[i]));
+        if (!f.ok) {
+            drop complain(path, "can't be read");
+            bad = bad + 1i64;
+        } else {
+            CompiledSvg:r = raw compile_svg_bytes(f.bytes[0i64...f.bytes.len], @options, @hooks);
+            SvgError:e = r.status.code;
+            if (e == SvgError.None) {
+                fixed uint8[]:name = string_bytes(path);
+                Part:p = raw base_name(name);
+                e = raw pack_add(@pack, name[p.from...p.to], r.words[0i64...r.words.count]);
+                if (e == SvgError.BudgetExceeded) {
+                    drop complain(path, "there are more than 64 different variables in all files");
+                    pass 1i32;
+                }
+            }
+            if (e != SvgError.None) {
+                drop complain(path, raw error_name(e));
+                bad = bad + 1i64;
+            }
+        }
+        i = i + 1i64;
+    }
+    if (bad > 0i64) { pass 1i32; }
+    List<uint32>:words = raw write_svg_pack(@pack);
+    if (words.count == 0i64) {
+        drop say(STDERR, "npksvgc: two files have the same name");
+        pass 1i32;
+    }
+    if (pack_at > 0i64) {
+        TextOut:t = raw text_out();
+        i = 0i64;
+        while (i < words.count) decreases (words.count - i) {
+            int64:w = words[i] => int64;
+            drop put_byte(@t, w);
+            drop put_byte(@t, w >> 8i64);
+            drop put_byte(@t, w >> 16i64);
+            drop put_byte(@t, w >> 24i64);
+            i = i + 1i64;
+        }
+        if (!(raw save(raw arg(argv, pack_at), @t))) { pass 1i32; }
+    }
+    if (module_at > 0i64) {
+        TextOut:t = raw text_out();
+        drop put_text(@t, "mod:");
+        drop put_text(@t, is (mod_at > 0i64) : raw arg(argv, mod_at) : "icon_pack");
+        drop put_text(@t, ";");
+        drop put_line_end(@t);
+        drop put_line_end(@t);
+        drop put_text(@t, "// Made by npksvgc. open_svg_pack of npksvg reads it.");
+        drop put_line_end(@t);
+        drop put_text(@t, "pub fixed uint32[");
+        drop put_number(@t, words.count);
+        drop put_text(@t, "]:SVG_PACK = [");
+        i = 0i64;
+        while (i < words.count) decreases (words.count - i) {
+            if ((i % 12i64) == 0i64) {
+                drop put_line_end(@t);
+                drop put_text(@t, "    ");
+            } else { drop put_text(@t, " "); }
+            drop put_number(@t, words[i] => int64);
+            drop put_text(@t, is (i + 1i64 < words.count) : "u32," : "u32];");
+            i = i + 1i64;
+        }
+        drop put_line_end(@t);
+        if (!(raw save(raw arg(argv, module_at), @t))) { pass 1i32; }
+    }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) { exit (raw run(argv)); };
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

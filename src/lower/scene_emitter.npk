@@ -1,0 +1,416 @@
+mod:scene_emitter;
+
+// An asset as a list of records for a renderer, in one size and with the colours of one theme. Outlines stay in the asset, and a record says where they are, so that what a
+// renderer has made of them can be used again. Everything is written into rows of the caller, and nothing is allocated.
+use "../contracts/compiled_ir.npk".*;
+use "../contracts/svg_types.npk".*;
+use "../geom/curve_math.npk".{with_point, EMPTY_BOX};
+use "../geom/fixed_math.npk".*;
+use "../geom/stroke_dash_expand.npk".*;
+
+pub fixed int64:SVG_MAX_VARIABLES = 64i64;
+
+// What the host has for the variables of an asset, in their order. Colours are 0xAARRGGBB.
+#[derive(Copy)]
+pub struct:ThemeSlotPalette = { uint32:current_color; uint32[64]:colours; uint64:bound; };      // a bit for each that has one
+
+pub trait:SvgThemeSource = {
+    // The colour of a variable like --accent as 0xAARRGGBB, or -1 when there is none.
+    func:colour_of = int64(Self->:self, fixed uint8[]:name) never fails;
+};
+
+pub func:plain_palette = ThemeSlotPalette(uint32:current_color) pure never fails { pass ThemeSlotPalette{ current_color: current_color, colours: [], bound: 0u64 }; };
+
+// Asks the host once for each variable that an asset names.
+pub func:bind_svg_theme<T: SvgThemeSource> = ThemeSlotPalette(fixed uint32[]:asset, T->:source, uint32:current_color) never fails {
+    ThemeSlotPalette:p = raw plain_palette(current_color);
+    int64:n = raw min64(raw section_count(asset, Section.Names), SVG_MAX_VARIABLES);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:at = (raw section_from(asset, Section.Names)) + (i * NAME_WORDS);
+        int64:from = raw word_at(asset, at);
+        buffer:name = buffer_new(raw min64(raw word_at(asset, at + 1i64), 4096i64));
+        int64:k = 0i64;
+        while (k < name.len) decreases (name.len - k) { name[k] = raw svg_byte(asset, from + k); k = k + 1i64; }
+        int64:c = raw source.colour_of(name[0i64...name.len]);
+        if (c >= 0i64) {
+            p.colours[i] = (c & 4294967295i64) =>! uint32;
+            p.bound = p.bound | (1u64 << (i =>! uint64));
+        }
+        i = i + 1i64;
+    }
+    pass p;
+};
+
+// Where the drawing goes, in pixels with 6 fractional bits. scale_120 is how many pixels there are for 120 of CSS, for strokes that don't grow with the drawing.
+#[derive(Copy)]
+pub struct:SvgViewport = { int64:x; int64:y; int64:w; int64:h; int64:scale_120; };
+
+// What the renderer can do. Where it can't, the records are the nearest that it can, and the result says so.
+#[derive(Copy)]
+pub struct:SvgSinkCaps = {
+    bool:luminance_masks;
+    bool:blend_modes;
+    bool:elliptic_gradients;        // a radial gradient that isn't a circle, and whose colours don't go from its middle: see svg_circle_of
+    int64:max_layers;               // inside of each other, masks among them
+};
+pub fixed SvgSinkCaps:SVG_ALL_CAPS = SvgSinkCaps{ luminance_masks: true, blend_modes: true, elliptic_gradients: true, max_layers: 1048576i64 };
+
+#[derive(Copy)]
+pub enum:SvgRecordKind = { Begin; Path; Image; ClipRect; ClipPath; PopClip; Layer; PopLayer; Mask; EndMask; End; };
+
+#[derive(Copy)]
+pub struct:SvgRecord = {
+    SvgRecordKind:kind;
+    bool:even_odd;
+    bool:in_scratch;            // the outline is in the caller's row and not in the asset: it is right for this size only
+    bool:luminance;
+    bool:linear;
+    SvgPaintKind:paint_kind;
+    uint32:color;               // for a slot, with the opacity of the paint in its alpha
+    int64:gradient;             // for a gradient, its index, and where the colours of its stops are in the caller's row
+    int64:colours;
+    int64:alpha;                // of a gradient, picture or layer: 0 to 65536
+    int64:from;                 // the words of the outline, see compiled_ir
+    int64:count;
+    Box:bounds;                 // in asset space
+    int64:path;                 // the same number for the same outline of the asset, or -1
+    int64:image;                // index of a SvgImage
+    int64:blend;                // a number of SvgBlend, for a layer
+    // Begin: a coordinate v of asset space is ((v * scale + 2^26) >> 27) + shift in pixels with 6 fractional bits
+    int64:scale_x; int64:scale_y;
+    int64:shift_x; int64:shift_y;
+    uint64:key;                 // of the asset
+};
+
+#[derive(Copy)]
+pub struct:SvgEmitted = {
+    SvgError:code;              // None, SinkFull, ScratchFull or BadAsset
+    int64:records;              // how many were written, and colours of stops, and words of outlines
+    int64:colours;
+    int64:outlines;
+    bool:degraded;              // the renderer can't do something that the drawing has
+};
+
+pub fixed SvgRecord:NO_RECORD = SvgRecord{
+    kind: SvgRecordKind.Begin, even_odd: false, in_scratch: false, luminance: false, linear: false, paint_kind: SvgPaintKind.Slot, color: 0u32, gradient: 0i64, colours: 0i64,
+    alpha: 65536i64, from: 0i64, count: 0i64, bounds: Box{ x0: 0i64, y0: 0i64, x1: 0i64, y1: 0i64 }, path: -1i64, image: 0i64, blend: 0i64, scale_x: 0i64, scale_y: 0i64,
+    shift_x: 0i64, shift_y: 0i64, key: 0u64 };
+
+// How asset space goes into a viewport. `ok` is false for one without an inside, or with a number above 2^40, which is 2^34 pixels.
+#[derive(Copy)]
+pub struct:SvgFit = { bool:ok; int64:scale_x; int64:scale_y; int64:shift_x; int64:shift_y; };
+
+fixed int64:MOST_PIXELS = 1099511627776i64;
+
+pub func:fit_viewport = SvgFit(SvgInfo:info, SvgViewport:v) pure never fails {
+    SvgFit:none = SvgFit{ ok: false, scale_x: 0i64, scale_y: 0i64, shift_x: 0i64, shift_y: 0i64 };
+    if ((info.extent_w <= 0i64) || (info.extent_h <= 0i64) || (v.w <= 0i64) || (v.h <= 0i64)) { pass none; }
+    if ((v.w > MOST_PIXELS) || (v.h > MOST_PIXELS) || ((raw abs64(v.x)) > MOST_PIXELS) || ((raw abs64(v.y)) > MOST_PIXELS)) { pass none; }
+    int64:sx = raw mul_div_round(v.w, 134217728i64, info.extent_w);
+    int64:sy = raw mul_div_round(v.h, 134217728i64, info.extent_h);
+    int64:x = 0i64;
+    int64:y = 0i64;
+    if (info.aspect.fit != Fit.None) {
+        bool:wide = (((v.w => int128) * (info.extent_h => int128)) > ((v.h => int128) * (info.extent_w => int128)));
+        if (wide == (info.aspect.fit == Fit.Slice)) { sy = sx; } else { sx = sy; }
+        int64:left_x = v.w - (raw mul_shift_round(info.extent_w, sx, 27i64));
+        int64:left_y = v.h - (raw mul_shift_round(info.extent_h, sy, 27i64));
+        x = is (info.aspect.x == 0i64) : 0i64 : (is (info.aspect.x == 1i64) : left_x / 2i64 : left_x);
+        y = is (info.aspect.y == 0i64) : 0i64 : (is (info.aspect.y == 1i64) : left_y / 2i64 : left_y);
+    }
+    if ((sx <= 0i64) || (sy <= 0i64) || (sx > MOST_PIXELS) || (sy > MOST_PIXELS)) { pass none; }
+    pass SvgFit{ ok: true, scale_x: sx, scale_y: sy, shift_x: v.x + x, shift_y: v.y + y };
+};
+
+// The colour of a slot with a palette, or 0 for one that paints nothing.
+pub func:slot_colour = uint32(fixed uint32[]:asset, int64:slot, ThemeSlotPalette:p) never fails {
+    int64:i = slot;
+    int64:steps = 0i64;
+    while (steps < 16i64) decreases (16i64 - steps) {
+        SvgPaintSlot:s = raw svg_slot(asset, i);
+        if (s.kind == SvgSlotKind.Literal) { pass s.color; }
+        if (s.kind == SvgSlotKind.CurrentColor) { pass p.current_color; }
+        if (s.kind == SvgSlotKind.None) { pass 0u32; }
+        if ((s.name >= 0i64) && (s.name < SVG_MAX_VARIABLES)) { if ((p.bound & (1u64 << (s.name =>! uint64))) != 0u64) { pass p.colours[s.name]; } }
+        // A fallback is always a slot before
+        if ((s.fallback < 0i64) || (s.fallback >= i)) { pass 0u32; }
+        i = s.fallback;
+        steps = steps + 1i64;
+    }
+    pass 0u32;
+};
+
+// A colour whose alpha is multiplied by `alpha`, from 0 to 65536.
+pub func:with_alpha = uint32(uint32:c, int64:alpha) pure never fails {
+    int64:a = ((((c >> 24u32) => int64) * (raw clamp64(alpha, 0i64, Q16))) + 32768i64) >> 16i64;
+    pass (((c => int64) & 16777215i64) | (a << 24i64)) =>! uint32;
+};
+
+// The gradient as a circle around its middle, for a renderer that knows no others: with the mean of its two radii, and with colours that go from the middle.
+pub func:svg_circle_of = SvgGradientDef(SvgGradientDef:g) pure never fails {
+    if (!g.radial) { pass g; }
+    SvgGradientDef:c = g;
+    int64:r = ((raw length_floor(g.x1, g.y1)) + (raw length_floor(g.x2, g.y2))) >> 1i64;
+    c.x1 = r;
+    c.y1 = 0i64;
+    c.x2 = 0i64;
+    c.y2 = r;
+    c.fx = 0i64;
+    c.fy = 0i64;
+    pass c;
+};
+
+func:is_circle = bool(SvgGradientDef:g) pure never fails {
+    int64:slack = ((raw abs64(g.x1)) + (raw abs64(g.y1))) >> 12i64;
+    bool:round = (((raw abs64(g.x1 - g.y2)) <= slack) && ((raw abs64(g.y1 + g.x2)) <= slack)) || (((raw abs64(g.x1 + g.y2)) <= slack) && ((raw abs64(g.y1 - g.x2)) <= slack));
+    pass (round && (g.fx == 0i64) && (g.fy == 0i64) && (g.fr == 0i64));
+};
+
+// How much room emit_compiled_svg_to_scene needs for an asset, besides the outlines of strokes that depend on the size.
+#[derive(Copy)]
+pub struct:SvgEmitSizes = { int64:records; int64:colours; bool:strokes; };
+
+pub func:svg_emit_sizes = SvgEmitSizes(fixed uint32[]:asset) never fails {
+    int64:n = raw section_count(asset, Section.Nodes);
+    SvgEmitSizes:s = SvgEmitSizes{ records: n + 2i64, colours: 0i64, strokes: ((raw word_at(asset, AT_FLAGS)) & ASSET_SCALES) != 0i64 };
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        SvgDrawNode:d = raw svg_node(asset, i);
+        if (((d.kind == SvgNodeKind.Path) || (d.kind == SvgNodeKind.Stroke)) && (d.paint_kind == SvgPaintKind.Gradient)) { s.colours = s.colours + (raw svg_gradient(asset, d.paint)).stop_count; }
+        i = i + 1i64;
+    }
+    pass s;
+};
+
+// The line of a stroke whose width is one of pixels, in pixels with 24 fractional bits. How many numbers, or -1 when there is no room for them.
+func:line_in_pixels = int64(fixed uint32[]:asset, SvgDrawNode:d, SvgFit:f, int64[]:out) never fails {
+    int64:base = (raw section_from(asset, Section.Outlines)) + d.from;
+    int64:i = 0i64;
+    int64:n = 0i64;
+    while (i < d.count) decreases (d.count - i) {
+        int64:k = raw word_at(asset, base + i);
+        int64:size = raw command_size(k);
+        if (n + size > out.len) { pass -1i64; }
+        out[n] = k;
+        int64:j = 1i64;
+        while (j < size) decreases (size - j) {
+            int64:v = raw signed_at(asset, base + i + j);
+            // The scale takes 27 bits to 6 fractional ones
+            out[n + j] = raw mul_shift_round(v, is ((j & 1i64) == 1i64) : f.scale_x : f.scale_y, 9i64);
+            j = j + 1i64;
+        }
+        n = n + size;
+        i = i + size;
+    }
+    pass n;
+};
+
+// Writes what a stroke in pixels covers as an outline in asset space. How many words, or -1.
+func:outline_from_pixels = int64(int64[]:numbers, int64:from, int64:count, SvgFit:f, uint32[]:out, int64:at) never fails {
+    int64:i = 0i64;
+    while (i < count) decreases (count - i) {
+        int64:k = numbers[from + i];
+        int64:size = raw command_size(k);
+        if (at + i + size > out.len) { pass -1i64; }
+        out[at + i] = k =>! uint32;
+        int64:j = 1i64;
+        while (j < size) decreases (size - j) {
+            int64:v = raw mul_div_round(numbers[from + i + j], 512i64, is ((j & 1i64) == 1i64) : f.scale_x : f.scale_y);
+            out[at + i + j] = ((raw clamp64(v, -2147483647i64, 2147483647i64)) & 4294967295i64) =>! uint32;
+            j = j + 1i64;
+        }
+        i = i + size;
+    }
+    pass count;
+};
+
+// Writes the records of an asset. `colours` gets those of the stops of gradients. Strokes that keep their width need `lines` and `numbers` to work in, and leave their outlines in
+// `outlines`: these three may be empty for an asset without such strokes.
+// svg_emit_sizes says how long the first two have to be.
+pub func:emit_compiled_svg_to_scene = SvgEmitted(fixed uint32[]:asset, SvgViewport:v, ThemeSlotPalette:palette, SvgSinkCaps:caps, SvgRecord[]:records, uint32[]:colours, int64[]:lines,
+                                                  int64[]:numbers, uint32[]:outlines) never fails {
+    SvgEmitted:r = SvgEmitted{ code: SvgError.None, records: 0i64, colours: 0i64, outlines: 0i64, degraded: false };
+    if (((raw word_at(asset, AT_MAGIC)) != (SVG_ASSET_MAGIC => int64)) || ((raw word_at(asset, AT_VERSION)) != SVG_ASSET_VERSION)) {
+        r.code = SvgError.BadAsset;
+        pass r;
+    }
+    SvgInfo:info = raw svg_info(asset);
+    SvgFit:f = raw fit_viewport(info, v);
+    int64:n = is (f.ok) : info.nodes : 0i64;
+    int64:depth = 0i64;             // of layers and masks in the asset
+    int64:hidden_from = 0i64;       // what is in a mask that the renderer has no layer for isn't written: the depth of that mask
+    int64:i = -1i64;
+    while (i <= n) decreases (n - i) {
+        SvgRecord:q = NO_RECORD;
+        bool:write = true;
+        if (i < 0i64) {
+            q.scale_x = f.scale_x;
+            q.scale_y = f.scale_y;
+            q.shift_x = f.shift_x;
+            q.shift_y = f.shift_y;
+            q.key = info.key;
+            q.bounds = Box{ x0: 0i64, y0: 0i64, x1: info.extent_w, y1: info.extent_h };
+        }
+        else if (i == n) { q.kind = SvgRecordKind.End; }
+        else {
+            SvgDrawNode:d = raw svg_node(asset, i);
+            q.even_odd = d.even_odd;
+            q.bounds = d.bounds;
+            q.from = d.from;
+            q.count = d.count;
+            q.alpha = d.alpha;
+            pick (d.kind) {
+                (SvgNodeKind.Path, SvgNodeKind.Stroke) {
+                    q.kind = SvgRecordKind.Path;
+                    q.path = d.path;
+                    q.paint_kind = d.paint_kind;
+                    if (d.paint_kind == SvgPaintKind.Slot) { q.color = raw with_alpha(raw slot_colour(asset, d.paint, palette), d.alpha); }
+                    else {
+                        SvgGradientDef:g = raw svg_gradient(asset, d.paint);
+                        q.gradient = d.paint;
+                        q.colours = r.colours;
+                        if (g.radial && (!caps.elliptic_gradients)) { if (!(raw is_circle(g))) { r.degraded = true; } }
+                        if (hidden_from == 0i64) {
+                            if (r.colours + g.stop_count > colours.len) {
+                                r.code = SvgError.SinkFull;
+                                pass r;
+                            }
+                            int64:k = 0i64;
+                            while (k < g.stop_count) decreases (g.stop_count - k) {
+                                SvgStop:s = raw svg_stop(asset, g.stop_from + k);
+                                colours[r.colours + k] = raw with_alpha(raw slot_colour(asset, s.slot, palette), s.alpha);
+                                k = k + 1i64;
+                            }
+                            r.colours = r.colours + g.stop_count;
+                        }
+                    }
+                    if ((d.kind == SvgNodeKind.Stroke) && (hidden_from == 0i64)) {
+                        int64:used = raw stroke_in_pixels(asset, d, f, v, lines, numbers, outlines, r.outlines);
+                        if (used < 0i64) {
+                            r.code = SvgError.ScratchFull;
+                            pass r;
+                        }
+                        q.in_scratch = true;
+                        q.path = -1i64;
+                        q.from = r.outlines;
+                        q.count = used;
+                        q.bounds = raw outline_box(outlines, r.outlines, used);
+                        r.outlines = r.outlines + used;
+                    }
+                },
+                (SvgNodeKind.Image) { q.kind = SvgRecordKind.Image; q.image = d.stroke; },
+                (SvgNodeKind.ClipRect) { q.kind = SvgRecordKind.ClipRect; },
+                (SvgNodeKind.ClipPath) { q.kind = SvgRecordKind.ClipPath; q.path = d.path; },
+                (SvgNodeKind.PopClip) { q.kind = SvgRecordKind.PopClip; },
+                (SvgNodeKind.Layer) {
+                    q.kind = SvgRecordKind.Layer;
+                    q.blend = d.paint;
+                    if ((!caps.blend_modes) && (d.paint != 0i64)) {
+                        q.blend = 0i64;
+                        r.degraded = true;
+                    }
+                    // Without a layer, its content goes onto the rest as it is
+                    if (depth >= caps.max_layers) {
+                        write = false;
+                        r.degraded = true;
+                    }
+                    depth = depth + 1i64;
+                },
+                (SvgNodeKind.PopLayer) {
+                    q.kind = SvgRecordKind.PopLayer;
+                    depth = depth - 1i64;
+                    if (depth >= caps.max_layers) { write = false; }
+                },
+                (SvgNodeKind.Mask) {
+                    q.kind = SvgRecordKind.Mask;
+                    q.luminance = (d.luminance && caps.luminance_masks);
+                    q.linear = (q.luminance && d.linear);
+                    if (d.luminance && (!caps.luminance_masks)) { r.degraded = true; }
+                    if ((depth >= caps.max_layers) && (hidden_from == 0i64)) {
+                        hidden_from = depth + 1i64;
+                        r.degraded = true;
+                    }
+                    depth = depth + 1i64;
+                },
+                (SvgNodeKind.EndMask) {
+                    q.kind = SvgRecordKind.EndMask;
+                    if (depth == hidden_from) {
+                        hidden_from = 0i64;
+                        write = false;
+                    }
+                    depth = depth - 1i64;
+                }
+            }
+            if (hidden_from > 0i64) { write = false; }
+        }
+        if (write) {
+            if (r.records >= records.len) {
+                r.code = SvgError.SinkFull;
+                pass r;
+            }
+            records[r.records] = q;
+            r.records = r.records + 1i64;
+        }
+        i = i + 1i64;
+    }
+    pass r;
+};
+
+func:outline_box = Box(uint32[]:o, int64:from, int64:count) never fails {
+    Box:b = EMPTY_BOX;
+    int64:i = 0i64;
+    while (i < count) decreases (count - i) {
+        int64:size = raw command_size(o[from + i] => int64);
+        int64:j = 1i64;
+        while (j + 1i64 < size) decreases (size - j) { b = raw with_point(b, raw signed(o[from + i + j] => int64), raw signed(o[from + i + j + 1i64] => int64)); j = j + 2i64; }
+        i = i + size;
+    }
+    pass (is (b.x0 > b.x1) : Box{ x0: 0i64, y0: 0i64, x1: 0i64, y1: 0i64 } : b);
+};
+
+// Strokes the line of a node for this size. How many words of `outlines` from `at` on that takes, or -1 when a row is too short.
+func:stroke_in_pixels = int64(fixed uint32[]:asset, SvgDrawNode:d, SvgFit:f, SvgViewport:v, int64[]:lines, int64[]:numbers, uint32[]:outlines, int64:at) never fails {
+    SvgStrokeStyle:s = raw svg_stroke_style(asset, d.stroke);
+    int64:n = raw line_in_pixels(asset, d, f, lines);
+    if ((n < 0i64) || (n + s.dash_count > lines.len)) { pass -1i64; }
+    int64:scale = raw clamp64(v.scale_120, 1i64, 1048576i64);
+    // From 16 fractional bits of CSS pixels to 24 of the viewport's
+    int64:dashes = raw section_from(asset, Section.Dashes);
+    int64:i = 0i64;
+    while (i < s.dash_count) decreases (s.dash_count - i) { lines[n + i] = raw mul_div_round(raw word_at(asset, dashes + s.dash_from + i), 256i64 * scale, 120i64); i = i + 1i64; }
+    int64:m = n + s.dash_count;
+    StrokeStyle:style = StrokeStyle{ half: raw mul_div_round(s.width, 128i64 * scale, 120i64), cap: s.cap, join: s.join, miter: s.miter,
+                                     dash_offset: raw mul_div_round(s.dash_offset, 256i64 * scale, 120i64), path_length: -1i64, tolerance: 524288i64 };
+    StrokeResult:r = raw expand_stroke_to_filled_contours(lines[0i64...n], style, lines[n...m], numbers, numbers.len);
+    if (!r.ok) { pass -1i64; }
+    pass (raw outline_from_pixels(numbers, 0i64, r.used, f, outlines, at));
+};
+
+// Rows for emit_svg, which can be used again for the next size, theme or drawing.
+pub struct:SvgRows = { List<SvgRecord>:records; List<uint32>:colours; List<int64>:lines; List<int64>:numbers; List<uint32>:outlines; };
+
+pub func:svg_rows = SvgRows() never fails {
+    pass SvgRows{ records: raw list_init::<SvgRecord>(8i64), colours: raw list_init::<uint32>(8i64), lines: raw list_init::<int64>(1i64), numbers: raw list_init::<int64>(1i64),
+                  outlines: raw list_init::<uint32>(1i64) };
+};
+
+fixed int64:MOST_ROOM = 4194304i64;
+
+// emit_compiled_svg_to_scene into rows that are made as long as they have to be. ScratchFull only when four million numbers aren't enough for the strokes.
+pub func:emit_svg = SvgEmitted(fixed uint32[]:asset, SvgViewport:v, ThemeSlotPalette:palette, SvgSinkCaps:caps, SvgRows->:rows) never fails {
+    SvgEmitSizes:sizes = raw svg_emit_sizes(asset);
+    while (rows.records.count < sizes.records) decreases (sizes.records - rows.records.count) { drop list_push(@rows.records, NO_RECORD); }
+    while (rows.colours.count < sizes.colours) decreases (sizes.colours - rows.colours.count) { drop list_push(@rows.colours, 0u32); }
+    SvgEmitted:e = SvgEmitted{ code: SvgError.ScratchFull, records: 0i64, colours: 0i64, outlines: 0i64, degraded: false };
+    int64:room = is (sizes.strokes) : raw clamp64(rows.numbers.count, 4096i64, MOST_ROOM) : 0i64;
+    while ((e.code == SvgError.ScratchFull) && (room <= MOST_ROOM)) decreases (MOST_ROOM - room) {
+        while (rows.lines.count < room) decreases (room - rows.lines.count) { drop list_push(@rows.lines, 0i64); }
+        while (rows.numbers.count < room) decreases (room - rows.numbers.count) { drop list_push(@rows.numbers, 0i64); }
+        while (rows.outlines.count < room) decreases (room - rows.outlines.count) { drop list_push(@rows.outlines, 0u32); }
+        e = raw emit_compiled_svg_to_scene(asset, v, palette, caps, rows.records[0i64...rows.records.count], rows.colours[0i64...rows.colours.count], rows.lines[0i64...rows.lines.count],
+                                           rows.numbers[0i64...rows.numbers.count], rows.outlines[0i64...rows.outlines.count]);
+        room = raw max64(room * 4i64, 4096i64);
+    }
+    pass e;
+};

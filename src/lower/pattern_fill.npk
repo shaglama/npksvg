@@ -1,0 +1,143 @@
+mod:pattern_fill;
+
+// Patterns: where the tiles of one lie for an element, and what is in each.
+use "../contracts/compiled_ir.npk".{Aspect, ASPECT_DEFAULT};
+use "../contracts/svg_types.npk".*;
+use "../geom/affine.npk".*;
+use "../geom/curve_math.npk".{EMPTY_BOX, with_point};
+use "../geom/fixed_math.npk".*;
+use "../geom/viewbox_affine.npk".*;
+use "../style/cascade_defs.npk".*;
+use "../style/css_color_vars.npk".*;
+use "../xml/names.npk".*;
+use "../xml/xml_tokenizer.npk".*;
+use "./gradient_clip_mask.npk".*;
+
+#[derive(Copy)]
+pub struct:PatternTiles = {
+    bool:ok;
+    int64:source;           // the pattern whose content it is
+    Affine:map;             // from the units of the tiles to those of the root
+    Box:tile;               // the one that the attributes describe
+    Affine:content;         // from the units of the content to those of the tiles, for this one
+    int64:view_w; int64:view_h;
+    bool:shows_all;         // what is beside a tile is drawn too
+};
+
+fixed PatternTiles:NO_TILES = PatternTiles{ ok: false, source: -1i64, map: IDENTITY, tile: Box{ x0: 0i64, y0: 0i64, x1: 0i64, y1: 0i64 }, content: IDENTITY, view_w: 0i64, view_h: 0i64,
+                                            shows_all: false };
+
+func:tile_length = int64(SvgWork->:w, int64:n, int64:name, bool:boxed, int64:font_size, int64:whole) never fails {
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:a = raw attribute_of(@w.xml, w.spare[i], name);
+        if (a >= 0i64) {
+            Length:k = raw parse_svg_length(w.text.bytes[0i64...w.text.used], w.xml.attrs[a].from, w.xml.attrs[a].to);
+            if (k.ok) { pass (raw length_in(k, font_size, is (boxed) : LOCAL_ONE : whole)); }
+        }
+        i = i + 1i64;
+    }
+    pass 0i64;
+};
+
+// The tiles of a pattern for an element that `m` places, with a box and a view.
+pub func:read_pattern = PatternTiles(SvgWork->:w, int64:pattern, Affine:m, Box:box, int64:view_w, int64:view_h) never fails {
+    int64:style = raw style_in_document(w, pattern);
+    int64:font = w.styles[style].font_size;
+    int64:n = raw reference_chain(w, pattern, TAG_PATTERN, TAG_PATTERN);
+    bool:boxed = raw in_box_units(w, raw chain_attribute(w, 0i64, n, ATTR_PATTERN_UNITS), true);
+    bool:content_boxed = raw in_box_units(w, raw chain_attribute(w, 0i64, n, ATTR_PATTERN_CONTENT_UNITS), false);
+    Affine:unit_box = raw box_map(box);
+    int64:x = raw tile_length(w, n, ATTR_X, boxed, font, view_w);
+    int64:y = raw tile_length(w, n, ATTR_Y, boxed, font, view_h);
+    int64:width = raw tile_length(w, n, ATTR_WIDTH, boxed, font, view_w);
+    int64:height = raw tile_length(w, n, ATTR_HEIGHT, boxed, font, view_h);
+    if (boxed) {
+        if (!(raw drawable(unit_box))) { pass NO_TILES; }
+        Point:p = raw apply(unit_box, x, y);
+        Point:q = raw apply_direction(unit_box, width, height);
+        x = p.x;
+        y = p.y;
+        width = q.x;
+        height = q.y;
+    }
+    if ((width <= 0i64) || (height <= 0i64)) { pass NO_TILES; }
+    PatternTiles:t = NO_TILES;
+    t.ok = true;
+    t.tile = Box{ x0: x, y0: y, x1: x + width, y1: y + height };
+    t.map = m;
+    t.view_w = view_w;
+    t.view_h = view_h;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:a = raw attribute_of(@w.xml, w.spare[i], ATTR_PATTERN_TRANSFORM);
+        if (a >= 0i64) {
+            TransformResult:own = raw parse_transform_list(w.text.bytes[0i64...w.text.used], w.xml.attrs[a].from, w.xml.attrs[a].to, false);
+            if (own.ok) {
+                int64:e = w.spare[i];
+                int64:its = raw style_in_document(w, e);
+                Affine:turn = raw map_of(w, e, its, ATTR_PATTERN_TRANSFORM, is (boxed) : box.x1 - box.x0 : view_w, is (boxed) : box.y1 - box.y0 : view_h);
+                if (boxed && (w.styles[its].origin.from < w.styles[its].origin.to)) {
+                    // transform-origin is a place in the box
+                    turn = raw compose(raw compose(raw shifted(box.x0, box.y0), turn), raw shifted(0i64 - box.x0, 0i64 - box.y0));
+                }
+                if (raw drawable(turn)) { t.map = raw compose(m, turn); }
+                break;
+            }
+        }
+        i = i + 1i64;
+    }
+    if (!(raw drawable(t.map))) { pass NO_TILES; }
+    // What is in a pattern begins at the corner of the tile, whatever its units are
+    t.content = raw shifted(x, y);
+    int64:v = raw chain_attribute(w, 0i64, n, ATTR_VIEW_BOX);
+    ViewBox:view = NO_VIEW_BOX;
+    if (v >= 0i64) { view = raw parse_view_box(w.text.bytes[0i64...w.text.used], w.xml.attrs[v].from, w.xml.attrs[v].to); }
+    if (view.ok) {
+        int64:a = raw chain_attribute(w, 0i64, n, ATTR_PRESERVE_ASPECT_RATIO);
+        Aspect:how = ASPECT_DEFAULT;
+        if (a >= 0i64) { how = raw parse_aspect(w.text.bytes[0i64...w.text.used], w.xml.attrs[a].from, w.xml.attrs[a].to); }
+        t.content = raw compose(raw shifted(x, y), raw view_box_map(view, how, width, height));
+        t.view_w = view.w;
+        t.view_h = view.h;
+    }
+    else if (content_boxed) {
+        if (!(raw drawable(unit_box))) { pass NO_TILES; }
+        t.content = Affine{ a: unit_box.a, b: 0i64, c: 0i64, d: unit_box.d, e: x, f: y };
+    }
+    if (!(raw drawable(t.content))) { pass NO_TILES; }
+    // The first in the row that has something in it
+    i = 0i64;
+    while (i < n) decreases (n - i) {
+        if (w.xml.nodes[w.spare[i]].first >= 0i64) {
+            t.source = w.spare[i];
+            break;
+        }
+        i = i + 1i64;
+    }
+    if (t.source < 0i64) { pass NO_TILES; }
+    int64:its = raw style_in_document(w, t.source);
+    t.shows_all = (w.styles[its].overflow_set && w.styles[its].overflow_visible);
+    pass t;
+};
+
+// Which tiles touch a box in asset space, when `back` maps that to the units of the tiles.
+#[derive(Copy)]
+pub struct:TileRange = { int64:i0; int64:j0; int64:columns; int64:rows; };
+
+func:floor_div = int64(int64:a, int64:b) pure never fails {
+    if (b <= 0i64) { pass 0i64; }
+    int64:q = a / b;
+    pass (is ((a < 0i64) && (q * b != a)) : q - 1i64 : q);
+};
+
+pub func:tiles_around = TileRange(PatternTiles:t, Box:b) pure never fails {
+    int64:w = t.tile.x1 - t.tile.x0;
+    int64:h = t.tile.y1 - t.tile.y0;
+    int64:i0 = raw floor_div(b.x0 - t.tile.x0, w);
+    int64:j0 = raw floor_div(b.y0 - t.tile.y0, h);
+    // A box that ends where a tile begins doesn't touch it
+    int64:i1 = raw floor_div(b.x1 - t.tile.x0 - 1i64, w);
+    int64:j1 = raw floor_div(b.y1 - t.tile.y0 - 1i64, h);
+    pass TileRange{ i0: i0, j0: j0, columns: raw max64(i1 - i0 + 1i64, 0i64), rows: raw max64(j1 - j0 + 1i64, 0i64) };
+};

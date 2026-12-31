@@ -1,0 +1,318 @@
+mod:wp16_compile;
+
+use "../src/api/npksvg_api.npk".*;
+use "./batch.npk".*;
+use "./words.npk".*;
+
+// Pictures come from a folder. Text is a box for each character, half as wide as high: that is enough to see where it goes.
+struct:TestHooks = { string:folder; bool:text; };
+
+impl:TestHooks:SvgHooks = {
+    func:text_outline = SvgRunSize(TestHooks->:self, SvgTextRun:run, fixed uint8[]:text, fixed uint8[]:family, List<PathCmd>->:out) never fails {
+        if ((!self.text) || (family.len < 0i64)) { pass NO_RUN; }
+        int64:x = 0i64;
+        int64:i = 0i64;
+        while (i < text.len) decreases (text.len - i) {
+            int64:half = run.font_size / 2i64;
+            if ((text[i] & 192u8) != 128u8) {
+                if (text[i] != 32u8) {
+                    drop list_push(out, raw move_to(x, 0i64 - half));
+                    drop list_push(out, raw line_to(x + (half - (half / 4i64)), 0i64 - half));
+                    drop list_push(out, raw line_to(x + (half - (half / 4i64)), 0i64));
+                    drop list_push(out, raw line_to(x, 0i64));
+                    drop list_push(out, raw close_at(x, 0i64 - half));
+                }
+                x = x + half + run.letter_spacing + (is (text[i] == 32u8) : run.word_spacing : 0i64);
+            }
+            i = i + 1i64;
+        }
+        pass SvgRunSize{ ok: true, advance: x, ascent: run.font_size, descent: 0i64 };
+    };
+    func:resolve_href = bool(TestHooks->:self, fixed uint8[]:href, List<uint8>->:out) never fails {
+        fixed uint8[]:folder = string_bytes(self.folder);
+        if (folder.len == 0i64) { pass false; }
+        buffer:name = buffer_new(folder.len + 1i64 + href.len);
+        int64:i = 0i64;
+        while (i < name.len) decreases (name.len - i) {
+            name[i] = is (i < folder.len) : folder[i] : (is (i == folder.len) : 47u8 : href[i - folder.len - 1i64]);
+            i = i + 1i64;
+        }
+        FileBytes:f = raw load_path(name[0i64...name.len]);
+        if (!f.ok) { pass false; }
+        i = 0i64;
+        while (i < f.bytes.len) decreases (f.bytes.len - i) { drop list_push(out, f.bytes[i]); i = i + 1i64; }
+        pass true;
+    };
+};
+
+// A theme in which each variable has a colour made of its name, but for those with an x in it.
+struct:TestTheme = { bool:unused; };
+impl:TestTheme:SvgThemeSource = {
+    func:colour_of = int64(TestTheme->:self, fixed uint8[]:name) never fails {
+        int64:c = is (self.unused) : 1i64 : 4278190080i64;
+        int64:i = 0i64;
+        while (i < name.len) decreases (name.len - i) {
+            if (name[i] == 120u8) { pass -1i64; }
+            c = c + (((name[i] => int64) * 65793i64) & 1118481i64);
+            i = i + 1i64;
+        }
+        pass c;
+    };
+};
+
+func:words_of = List<uint32>(fixed uint8[]:b, int64:from, int64:to) never fails {
+    List<uint32>:w = raw list_init::<uint32>((to - from) >> 2i64);
+    int64:i = from;
+    while (i + 4i64 <= to) decreases (to - i) {
+        drop list_push(@w, (b[i] => uint32) | ((b[i + 1i64] => uint32) << 8u32) | ((b[i + 2i64] => uint32) << 16u32) | ((b[i + 3i64] => uint32) << 24u32));
+        i = i + 4i64;
+    }
+    pass w;
+};
+
+func:put_words = NIL(Out->:o, fixed uint32[]:w) never fails {
+    int64:i = 0i64;
+    while (i < w.len) decreases (w.len - i) { drop put32(o, w[i] => int64); i = i + 1i64; }
+    pass NIL;
+};
+
+func:caps_of = SvgSinkCaps(int64:bits) never fails {
+    pass SvgSinkCaps{ luminance_masks: (bits & 1i64) == 0i64, blend_modes: (bits & 2i64) == 0i64, elliptic_gradients: (bits & 4i64) == 0i64,
+                      max_layers: is ((bits & 8i64) == 0i64) : 1048576i64 : bits >> 8i64 };
+};
+
+func:rows_for = SvgRows(int64:records, int64:colours, int64:scratch) never fails {
+    SvgRows:r = raw svg_rows();
+    while (r.records.count < records) decreases (records - r.records.count) { drop list_push(@r.records, NO_RECORD); }
+    while (r.colours.count < colours) decreases (colours - r.colours.count) { drop list_push(@r.colours, 0u32); }
+    while (r.lines.count < scratch) decreases (scratch - r.lines.count) { drop list_push(@r.lines, 0i64); drop list_push(@r.numbers, 0i64); drop list_push(@r.outlines, 0u32); }
+    pass r;
+};
+
+func:put_record = NIL(Out->:o, SvgRecord:r) never fails {
+    drop put64(o, r.kind =>! int64);
+    drop put64(o, (is (r.even_odd) : 1i64 : 0i64) | (is (r.in_scratch) : 2i64 : 0i64) | (is (r.luminance) : 4i64 : 0i64) | (is (r.linear) : 8i64 : 0i64)
+                  | (is (r.paint_kind == SvgPaintKind.Gradient) : 16i64 : 0i64));
+    drop put64(o, r.color => int64); drop put64(o, r.gradient); drop put64(o, r.colours); drop put64(o, r.alpha); drop put64(o, r.from); drop put64(o, r.count);
+    drop put64(o, r.bounds.x0); drop put64(o, r.bounds.y0); drop put64(o, r.bounds.x1); drop put64(o, r.bounds.y1);
+    drop put64(o, r.path); drop put64(o, r.image); drop put64(o, r.blend);
+    drop put64(o, r.scale_x); drop put64(o, r.scale_y); drop put64(o, r.shift_x); drop put64(o, r.shift_y);
+    drop put64(o, r.key =>! int64);
+    pass NIL;
+};
+
+// n[0] is what to do. 0: compiles. n[1]: 1 to keep ids, 2 for boxes as text, 4 to emit the asset and search it as 5 does, and to give back only whether that went well. n[2]: the first so many bytes are root_id. n[3]: max_render_extent_px. n[4] and n[5]: other limits of nodes and
+// commands. The answer is the error, its place, and the words.
+func:do_compile = NIL(fixed uint8[]:b, Case:c, Out->:o, string:folder) never fails {
+    TestHooks:hooks = TestHooks{ folder: string_concat(folder, ""), text: (c.n[1i64] & 2i64) != 0i64 };
+    SvgCompileOptions:options = raw svg_options();
+    options.keep_ids = ((c.n[1i64] & 1i64) != 0i64);
+    int64:i = c.from;
+    while (i < c.from + c.n[2i64]) decreases (c.from + c.n[2i64] - i) {
+        // Ids of tests have small letters and digits
+        int64:k = b[i] => int64;
+        k = is (k >= 97i64) : k - 87i64 : k - 48i64;
+        string:one = string_slice("0123456789abcdefghijklmnopqrstuvwxyz", k, k + 1i64) ?| "";
+        options.root_id = string_concat(options.root_id, one);
+        i = i + 1i64;
+    }
+    if (c.n[3i64] > 0i64) { options.max_render_extent_px = c.n[3i64]; }
+    if (c.n[4i64] > 0i64) { options.budget.max_expanded_nodes = c.n[4i64]; }
+    if (c.n[5i64] > 0i64) { options.budget.max_contour_cmds = c.n[5i64]; }
+    CompiledSvg:r = raw compile_svg_bytes(b[(c.from + c.n[2i64])...c.to], @options, @hooks);
+    if ((c.n[1i64] & 4i64) != 0i64) {
+        Tried:t = is (r.status.code == SvgError.None) : raw try_asset(r.words[0i64...r.words.count]) : Tried{ good: true, said: 0i64, records: 0i64 };
+        drop answer(r.status.code =>! int64, is (t.good) : t.said : -1i64, r.stats.expanded_nodes, r.stats.arena_bytes, b[0i64...0i64]);
+        pass NIL;
+    }
+    drop put_words(o, r.words[0i64...r.words.count]);
+    drop answer(r.status.code =>! int64, r.status.at, r.stats.expanded_nodes, r.stats.arena_bytes, o.bytes[0i64...o.n]);
+    pass NIL;
+};
+
+// 1: emits an asset. n[1], n[2]: width and height in pixels with 6 fractional bits. n[3]: scale_120. n[4]: what the renderer can't do. n[5]: how much less room it gets than it needs, and
+// bits from 32 on: the room for strokes. -1 for emit_svg, which makes its own
+func:do_emit = NIL(fixed uint8[]:b, Case:c, Out->:o) never fails {
+    List<uint32>:w = raw words_of(b, c.from, c.to);
+    fixed uint32[]:asset = w[0i64...w.count];
+    TestTheme:theme = TestTheme{ unused: false };
+    ThemeSlotPalette:p = raw bind_svg_theme(asset, @theme, 4279312947u32);
+    SvgViewport:v = SvgViewport{ x: 0i64, y: 0i64, w: c.n[1i64], h: c.n[2i64], scale_120: c.n[3i64] };
+    SvgRows:r = raw svg_rows();
+    SvgEmitted:e = SvgEmitted{ code: SvgError.None, records: 0i64, colours: 0i64, outlines: 0i64, degraded: false };
+    if (c.n[5i64] < 0i64) { e = raw emit_svg(asset, v, p, raw caps_of(c.n[4i64]), @r); }
+    else {
+        SvgEmitSizes:z = raw svg_emit_sizes(asset);
+        r = raw rows_for(raw max_of(z.records - (c.n[5i64] & 255i64), 0i64), raw max_of(z.colours - ((c.n[5i64] >> 8i64) & 255i64), 0i64), c.n[5i64] >> 32i64);
+        e = raw emit_compiled_svg_to_scene(asset, v, p, raw caps_of(c.n[4i64]), r.records[0i64...r.records.count], r.colours[0i64...r.colours.count], r.lines[0i64...r.lines.count],
+                                           r.numbers[0i64...r.numbers.count], r.outlines[0i64...r.outlines.count]);
+    }
+    int64:i = 0i64;
+    while (i < e.records) decreases (e.records - i) { drop put_record(o, r.records[i]); i = i + 1i64; }
+    drop put_words(o, r.colours[0i64...e.colours]);
+    drop put_words(o, r.outlines[0i64...e.outlines]);
+    drop answer((e.code =>! int64) | (is (e.degraded) : 256i64 : 0i64), e.records, e.colours, e.outlines, o.bytes[0i64...o.n]);
+    pass NIL;
+};
+
+func:max_of = int64(int64:a, int64:b) never fails { pass (is (a > b) : a : b); };
+
+// 2: what is at points. The first n[4] bytes are pairs of numbers in asset space, and the asset follows. The answer has the node, or -1, and the id of each.
+func:do_hits = NIL(fixed uint8[]:b, Case:c, Out->:o) never fails {
+    List<uint32>:w = raw words_of(b, c.from + c.n[4i64], c.to);
+    fixed uint32[]:asset = w[0i64...w.count];
+    SvgFit:f = raw fit_viewport(raw svg_info(asset), SvgViewport{ x: 0i64, y: 0i64, w: c.n[1i64], h: c.n[2i64], scale_120: c.n[3i64] });
+    int64:at = c.from;
+    while (at < c.from + c.n[4i64]) decreases (c.from + c.n[4i64] - at) {
+        SvgHit:h = raw hit_test_svg(asset, raw get64(b, at), raw get64(b, at + 8i64), f, c.n[3i64]);
+        drop put64(o, h.node);
+        drop put64(o, h.id_len);
+        int64:i = 0i64;
+        while (i < h.id_len) decreases (h.id_len - i) { drop put_byte(o, raw svg_byte(asset, h.id_from + i)); i = i + 1i64; }
+        at = at + 16i64;
+    }
+    drop answer(0i64, 0i64, 0i64, 0i64, o.bytes[0i64...o.n]);
+    pass NIL;
+};
+
+// 3: writes a pack of rows: the length of a name, that of an asset in bytes, and both.
+func:do_pack = NIL(fixed uint8[]:b, Case:c, Out->:o) never fails {
+    SvgPackBuilder:p = raw svg_pack_builder();
+    int64:at = c.from;
+    int64:bad = 0i64;
+    while (at < c.to) decreases (c.to - at) {
+        int64:name = raw get64(b, at);
+        int64:size = raw get64(b, at + 8i64);
+        List<uint32>:w = raw words_of(b, at + 16i64 + name, at + 16i64 + name + size);
+        SvgError:e = raw pack_add(@p, b[(at + 16i64)...(at + 16i64 + name)], w[0i64...w.count]);
+        if (e != SvgError.None) { bad = e =>! int64; }
+        at = at + 16i64 + name + size;
+    }
+    List<uint32>:w = raw write_svg_pack(@p);
+    drop put_words(o, w[0i64...w.count]);
+    drop answer(bad, w.count, 0i64, 0i64, o.bytes[0i64...o.n]);
+    pass NIL;
+};
+
+// 4: reads a pack, with its checksum when n[1] is 1: the names of all entries and variables, and the assets. The first n[2] bytes are a name to look for.
+func:do_unpack = NIL(fixed uint8[]:b, Case:c, Out->:o) never fails {
+    List<uint32>:w = raw words_of(b, c.from + c.n[2i64], c.to);
+    fixed uint32[]:pack = w[0i64...w.count];
+    SvgPack:p = raw open_svg_pack(pack, c.n[1i64] == 1i64);
+    buffer:name = buffer_new(256i64);
+    int64:i = 0i64;
+    while (i < p.count + p.name_count) decreases (p.count + p.name_count - i) {
+        bool:variable = (i >= p.count);
+        int64:n = raw pack_name(pack, p, is (variable) : i - p.count : i, variable, name[0i64...256i64]);
+        n = is (n > 256i64) : 256i64 : n;
+        drop put64(o, n);
+        drop put_text(o, name[0i64...n]);
+        if (!variable) {
+            PackPart:a = raw pack_get(pack, p, i);
+            drop put64(o, is (a.ok) : a.to - a.from : -1i64);
+            drop put_words(o, pack[a.from...a.to]);
+        }
+        i = i + 1i64;
+    }
+    drop answer(is (p.ok) : 1i64 : 0i64, p.count, p.name_count, raw pack_find(pack, p, b[c.from...(c.from + c.n[2i64])]), o.bytes[0i64...o.n]);
+    pass NIL;
+};
+
+// 5: words that may be anything. When they are a good asset, it is emitted and searched. The answer is whether it was, and what emitting said.
+func:do_try = NIL(fixed uint8[]:b, Case:c) never fails {
+    List<uint32>:w = raw words_of(b, c.from, c.to);
+    Tried:t = raw try_asset(w[0i64...w.count]);
+    drop answer(is (t.good) : 1i64 : 0i64, t.said, t.records, 0i64, b[0i64...0i64]);
+    pass NIL;
+};
+
+#[derive(Copy)]
+struct:Tried = { bool:good; int64:said; int64:records; };
+
+func:try_asset = Tried(fixed uint32[]:asset) never fails {
+    if (!(raw validate_svg_asset(asset))) { pass Tried{ good: false, said: -1i64, records: 0i64 }; }
+    Tried:t = Tried{ good: true, said: 0i64, records: 0i64 };
+    TestTheme:theme = TestTheme{ unused: false };
+    SvgEmitSizes:z = raw svg_emit_sizes(asset);
+    SvgRows:r = raw rows_for(z.records, z.colours, is (z.strokes) : 65536i64 : 0i64);
+    SvgViewport:v = SvgViewport{ x: 640i64, y: -64i64, w: 6400i64, h: 9000i64, scale_120: 120i64 };
+    int64:mode = 0i64;
+    while (mode < 3i64) decreases (3i64 - mode) {
+        SvgEmitted:e = raw emit_compiled_svg_to_scene(asset, v, raw bind_svg_theme(asset, @theme, 0u32), raw caps_of(is (mode == 0i64) : 0i64 : (is (mode == 1i64) : 7i64 : 264i64)),
+                                                      r.records[0i64...r.records.count], r.colours[0i64...r.colours.count], r.lines[0i64...r.lines.count],
+                                                      r.numbers[0i64...r.numbers.count], r.outlines[0i64...r.outlines.count]);
+        t.said = raw max_of(t.said, e.code =>! int64);
+        t.records = e.records;
+        mode = mode + 1i64;
+    }
+    SvgFit:f = raw fit_viewport(raw svg_info(asset), v);
+    int64:i = 0i64;
+    while (i < 25i64) decreases (25i64 - i) { discard(raw hit_test_svg(asset, (i % 5i64) * 11000000i64, (i / 5i64) * 11000000i64, f, 150i64)); i = i + 1i64; }
+    pass t;
+};
+
+// 6: seven numbers of any size and an asset: x, y, w, h and scale_120 of a viewport, and a point. The answer is the node there, and what emitting said.
+func:do_extreme = NIL(fixed uint8[]:b, Case:c) never fails {
+    List<uint32>:w = raw words_of(b, c.from + 56i64, c.to);
+    fixed uint32[]:asset = w[0i64...w.count];
+    SvgViewport:v = SvgViewport{ x: raw get64(b, c.from), y: raw get64(b, c.from + 8i64), w: raw get64(b, c.from + 16i64), h: raw get64(b, c.from + 24i64), scale_120: raw get64(b, c.from + 32i64) };
+    SvgEmitSizes:z = raw svg_emit_sizes(asset);
+    SvgRows:r = raw rows_for(z.records, z.colours, 16384i64);
+    SvgEmitted:e = raw emit_compiled_svg_to_scene(asset, v, raw plain_palette(0u32), SVG_ALL_CAPS, r.records[0i64...r.records.count], r.colours[0i64...r.colours.count],
+                                                  r.lines[0i64...r.lines.count], r.numbers[0i64...r.numbers.count], r.outlines[0i64...r.outlines.count]);
+    SvgFit:f = raw fit_viewport(raw svg_info(asset), v);
+    Point:p = raw point_in_asset(f, raw get64(b, c.from + 40i64), raw get64(b, c.from + 48i64));
+    SvgHit:h = raw hit_test_svg(asset, p.x, p.y, f, v.scale_120);
+    SvgHit:direct = raw hit_test_svg(asset, raw get64(b, c.from + 40i64), raw get64(b, c.from + 48i64), f, v.scale_120);
+    drop answer(h.node, direct.node, e.code =>! int64, e.records, b[0i64...0i64]);
+    pass NIL;
+};
+
+func:run = NIL(string:path, string:folder) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    Out:o = raw out_make();
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        o.n = 0i64;
+        pick (c.n[0i64]) {
+            (0i64) { drop do_compile(b, c, @o, folder); },
+            (1i64) { drop do_emit(b, c, @o); },
+            (2i64) { drop do_hits(b, c, @o); },
+            (3i64) { drop do_pack(b, c, @o); },
+            (4i64) { drop do_unpack(b, c, @o); },
+            (6i64) { drop do_extreme(b, c); },
+            (*) { drop do_try(b, c); }
+        }
+        at = c.to;
+    }
+    pass NIL;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len == 2i64) { drop run(raw arg(argv, 1i64), ""); }
+    if (argv.len > 2i64) { drop run(raw arg(argv, 2i64), raw arg(argv, 1i64)); }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

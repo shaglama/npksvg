@@ -1,0 +1,12 @@
+mod:npksvg_api;
+
+// The file that other repositories import.
+pub use "../contracts/svg_types.npk".*;
+pub use "../contracts/compiled_ir.npk".*;
+pub use "../geom/path_arc_parser.npk".{PathCmd, PathVerb, move_to, line_to, close_at};
+pub use "../style/cascade_defs.npk".{FontStyle};
+pub use "../lower/text_image_hooks.npk".{SvgHooks, SvgTextRun, SvgRunSize, NO_RUN, NoHooks, no_hooks};
+pub use "../lower/compile_svg.npk".{CompiledSvg, SvgCompileStats, compile_svg_bytes};
+pub use "../lower/scene_emitter.npk".*;
+pub use "../lower/binary_svg_cache.npk".{SvgPack, SvgPackBuilder, PackPart, svg_pack_builder, pack_add, write_svg_pack, open_svg_pack, pack_find, pack_get, pack_name, validate_svg_asset};
+pub use "../lower/hit_test_svg.npk".{SvgHit, NO_HIT, hit_test_svg, point_in_asset};

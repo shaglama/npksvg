@@ -29,8 +29,8 @@ func:c_path = buffer(fixed uint8[]:name) never fails {
     pass p;
 };
 
-func:open_file = int64(string:path, int64:flags) never fails {
-    buffer:p = raw c_path(string_bytes(path));
+func:open_file = int64(fixed uint8[]:path, int64:flags) never fails {
+    buffer:p = raw c_path(path);
     Result<int64>:r = sys(SYS_OPENAT, AT_FDCWD, p[0i64...p.len].ptr, flags, NEW_FILE_MODE);
     if (r.is_error) { pass -1i64; }
     pass r.value;
@@ -69,7 +69,8 @@ func:stat_field = int64(fixed uint8[]:b, int64:at, int64:n) never fails {
 };
 
 // A whole regular file. A folder, a device or a file that can't be read is not ok.
-pub func:load_file = FileBytes(string:path) never fails {
+pub func:load_file = FileBytes(string:path) never fails { pass (raw load_path(string_bytes(path))); };
+pub func:load_path = FileBytes(fixed uint8[]:path) never fails {
     int64:file = raw open_file(path, OPEN_READ);
     if (file < 0i64) { pass FileBytes{ ok: false, bytes: buffer_new(0i64) }; }
     buffer:stat = buffer_new(STAT_BYTES);
@@ -97,7 +98,7 @@ pub func:load_file = FileBytes(string:path) never fails {
 
 // Writes a file that must not exist yet, and leaves none behind when that fails.
 pub func:save_file = bool(string:path, fixed uint8[]:bytes) never fails {
-    int64:file = raw open_file(path, OPEN_NEW);
+    int64:file = raw open_file(string_bytes(path), OPEN_NEW);
     if (file < 0i64) { pass false; }
     bool:wrote = raw write_full(file, bytes);
     bool:closed = raw close_file(file);

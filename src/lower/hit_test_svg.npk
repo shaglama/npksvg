@@ -1,0 +1,217 @@
+mod:hit_test_svg;
+
+// What is drawn at a point: the last node that covers it, by the rule of its outline and through all clips, as pointer-events does it when nothing is said: masks and opacity
+// don't count. Outlines are tested exactly, with the signs of whole numbers.
+use "../contracts/compiled_ir.npk".*;
+use "../contracts/svg_types.npk".*;
+use "../geom/fixed_math.npk".*;
+use "./scene_emitter.npk".{SvgFit};
+
+#[derive(Copy)]
+pub struct:SvgHit = { bool:hit; int64:node; int64:id_from; int64:id_len; };     // the id is in the section Bytes, if the asset has ids
+pub fixed SvgHit:NO_HIT = SvgHit{ hit: false, node: -1i64, id_from: 0i64, id_len: 0i64 };
+
+// Twice the area of the triangle a, b, c. Positive when c is to the left of the way from a to b, with y upward.
+func:area = int128(int64:ax, int64:ay, int64:bx, int64:by, int64:cx, int64:cy) pure never fails {
+    pass (((bx - ax) => int128) * ((cy - ay) => int128)) - (((by - ay) => int128) * ((cx - ax) => int128));
+};
+
+// How often the line from a to b goes round (x, y), together with all others of a shape: 1 or -1 for one that crosses the way from there to the right.
+func:crossed = int64(int64:ax, int64:ay, int64:bx, int64:by, int64:x, int64:y) pure never fails {
+    if ((ay <= y) && (by > y)) { pass (is ((raw area(ax, ay, bx, by, x, y)) > 0i128) : 1i64 : 0i64); }
+    if ((by <= y) && (ay > y)) { pass (is ((raw area(ax, ay, bx, by, x, y)) < 0i128) : -1i64 : 0i64); }
+    pass 0i64;
+};
+
+// The same for what is between a curve and the line from its beginning to its end.
+func:in_bow = int64(int64:ax, int64:ay, int64:hx, int64:hy, int64:bx, int64:by, int64:x, int64:y) pure never fails {
+    int128:whole = raw area(ax, ay, hx, hy, bx, by);
+    if (whole == 0i128) { pass 0i64; }
+    int128:sign = is (whole > 0i128) : 1i128 : -1i128;
+    // Parts of the three corners in the point. On the curve, that of the handle squared is four times the product of the others
+    int128:u = sign * (raw area(hx, hy, bx, by, x, y));
+    int128:v = sign * (raw area(bx, by, ax, ay, x, y));
+    int128:w = sign * (raw area(ax, ay, hx, hy, x, y));
+    if ((u < 0i128) || (v <= 0i128) || (w < 0i128)) { pass 0i64; }
+    // Coordinates are no larger than 2^30, so that the three are no larger than 2^63 together, and no product here than 2^126
+    if (v * v <= 4i128 * u * w) { pass (is (whole > 0i128) : 1i64 : -1i64); }
+    pass 0i64;
+};
+
+// How often an outline goes round a point.
+pub func:winding_at = int64(fixed uint32[]:asset, int64:from, int64:count, int64:x, int64:y) never fails {
+    int64:base = (raw section_from(asset, Section.Outlines)) + from;
+    int64:sx = 0i64;
+    int64:sy = 0i64;
+    int64:px = 0i64;
+    int64:py = 0i64;
+    int64:n = 0i64;
+    int64:i = 0i64;
+    while (i < count) decreases (count - i) {
+        int64:k = raw word_at(asset, base + i);
+        if (k == CMD_CLOSE) {
+            n = n + (raw crossed(px, py, sx, sy, x, y));
+            px = sx;
+            py = sy;
+            i = i + 1i64;
+        } else {
+            int64:ax = raw signed_at(asset, base + i + 1i64);
+            int64:ay = raw signed_at(asset, base + i + 2i64);
+            if (k == CMD_QUAD) {
+                int64:bx = raw signed_at(asset, base + i + 3i64);
+                int64:by = raw signed_at(asset, base + i + 4i64);
+                n = n + (raw crossed(px, py, bx, by, x, y)) + (raw in_bow(px, py, ax, ay, bx, by, x, y));
+                px = bx;
+                py = by;
+                i = i + 5i64;
+            } else {
+                if (k == CMD_MOVE) {
+                    sx = ax;
+                    sy = ay;
+                } else { n = n + (raw crossed(px, py, ax, ay, x, y)); }
+                px = ax;
+                py = ay;
+                i = i + 3i64;
+            }
+        }
+    }
+    pass n;
+};
+
+func:in_box = bool(Box:b, int64:x, int64:y) pure never fails { pass ((x >= b.x0) && (x < b.x1) && (y >= b.y0) && (y < b.y1)); };
+
+func:covers = bool(fixed uint32[]:asset, SvgDrawNode:n, int64:x, int64:y) never fails {
+    if ((x < n.bounds.x0) || (x > n.bounds.x1) || (y < n.bounds.y0) || (y > n.bounds.y1)) { pass false; }
+    int64:w = raw winding_at(asset, n.from, n.count, x, y);
+    pass (is (n.even_odd) : (w & 1i64) != 0i64 : w != 0i64);
+};
+
+func:on_picture = bool(fixed uint32[]:asset, int64:image, int64:x, int64:y) never fails {
+    SvgImage:m = raw svg_image(asset, image);
+    int128:whole = ((m.ax => int128) * (m.by => int128)) - ((m.ay => int128) * (m.bx => int128));
+    if (whole == 0i128) { pass false; }
+    int128:sign = is (whole > 0i128) : 1i128 : -1i128;
+    int64:dx = x - m.x;
+    int64:dy = y - m.y;
+    int128:u = sign * (((dx => int128) * (m.by => int128)) - ((dy => int128) * (m.bx => int128)));
+    int128:v = sign * (((m.ax => int128) * (dy => int128)) - ((m.ay => int128) * (dx => int128)));
+    pass ((u >= 0i128) && (v >= 0i128) && (u < sign * whole) && (v < sign * whole));
+};
+
+// Whether a point is no farther from a line than half of its width, which is in pixels. Curves are taken for 16 lines, and dashes for whole lines.
+func:on_line = bool(fixed uint32[]:asset, SvgDrawNode:n, SvgFit:f, int64:scale_120, int64:x, int64:y) never fails {
+    SvgStrokeStyle:s = raw svg_stroke_style(asset, n.stroke);
+    int64:reach = raw mul_div_round(s.width, scale_120, 15360i64);          // half of it, with 10 fractional bits
+    int64:base = (raw section_from(asset, Section.Outlines)) + n.from;
+    int64:qx = raw mul_shift_round(x, f.scale_x, 23i64);
+    int64:qy = raw mul_shift_round(y, f.scale_y, 23i64);
+    int64:sx = 0i64;
+    int64:sy = 0i64;
+    int64:px = 0i64;
+    int64:py = 0i64;
+    int64:i = 0i64;
+    while (i < n.count) decreases (n.count - i) {
+        int64:k = raw word_at(asset, base + i);
+        int64:size = is (k == CMD_QUAD) : 5i64 : (is (k == CMD_CLOSE) : 1i64 : 3i64);
+        int64:hx = sx;
+        int64:hy = sy;
+        if (k != CMD_CLOSE) {
+            hx = raw mul_shift_round(raw signed_at(asset, base + i + 1i64), f.scale_x, 23i64);
+            hy = raw mul_shift_round(raw signed_at(asset, base + i + 2i64), f.scale_y, 23i64);
+        }
+        int64:bx = hx;
+        int64:by = hy;
+        if (k == CMD_QUAD) {
+            bx = raw mul_shift_round(raw signed_at(asset, base + i + 3i64), f.scale_x, 23i64);
+            by = raw mul_shift_round(raw signed_at(asset, base + i + 4i64), f.scale_y, 23i64);
+        }
+        if (k == CMD_MOVE) {
+            sx = bx;
+            sy = by;
+        } else {
+            int64:parts = is (k == CMD_QUAD) : 16i64 : 1i64;
+            int64:ax = px;
+            int64:ay = py;
+            int64:j = 1i64;
+            while (j <= parts) decreases (parts - j) {
+                int64:cx = bx;
+                int64:cy = by;
+                if (j < parts) {
+                    int64:t = 16i64 - j;
+                    cx = ((t * t * px) + (2i64 * t * j * hx) + (j * j * bx)) >> 8i64;
+                    cy = ((t * t * py) + (2i64 * t * j * hy) + (j * j * by)) >> 8i64;
+                }
+                if (raw is_near(ax, ay, cx, cy, qx, qy, reach)) { pass true; }
+                ax = cx;
+                ay = cy;
+                j = j + 1i64;
+            }
+        }
+        px = bx;
+        py = by;
+        i = i + size;
+    }
+    pass false;
+};
+
+func:is_near = bool(int64:ax, int64:ay, int64:bx, int64:by, int64:x, int64:y, int64:reach) pure never fails {
+    int128:dx = (bx - ax) => int128;
+    int128:dy = (by - ay) => int128;
+    int128:ux = (x - ax) => int128;
+    int128:uy = (y - ay) => int128;
+    int128:r2 = (reach => int128) * (reach => int128);
+    int128:whole = (dx * dx) + (dy * dy);
+    int128:along = (dx * ux) + (dy * uy);
+    if ((along <= 0i128) || (whole == 0i128)) { pass ((ux * ux) + (uy * uy) <= r2); }
+    if (along >= whole) {
+        int128:vx = (x - bx) => int128;
+        int128:vy = (y - by) => int128;
+        pass ((vx * vx) + (vy * vy) <= r2);
+    }
+    // The distance is |d x u| / |d|
+    int64:beside = raw narrowed((dx * uy) - (dy * ux));
+    int64:length = raw isqrt_floor_128(whole);
+    pass ((raw abs64(raw mul_div_round(beside, 1i64, raw max64(length, 1i64)))) <= reach);
+};
+
+// The topmost thing at (x, y), which is in asset space. The fit says at what size the drawing is shown, for lines whose width doesn't change with it; scale_120 is that of SvgViewport.
+pub func:hit_test_svg = SvgHit(fixed uint32[]:asset, int64:x, int64:y, SvgFit:f, int64:scale_120) never fails {
+    SvgHit:h = NO_HIT;
+    if (((raw abs64(x)) > 1073741824i64) || ((raw abs64(y)) > 1073741824i64)) { pass h; }
+    int64:n = raw section_count(asset, Section.Nodes);
+    int64:outside = 0i64;           // clips that the point isn't in, and those inside of them
+    int64:masks = 0i64;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        SvgDrawNode:d = raw svg_node(asset, i);
+        bool:hit = false;
+        pick (d.kind) {
+            (SvgNodeKind.Mask) { masks = masks + 1i64; },
+            (SvgNodeKind.EndMask) { masks = masks - 1i64; },
+            (SvgNodeKind.ClipRect, SvgNodeKind.ClipPath) {
+                if (masks == 0i64) {
+                    if (outside > 0i64) { outside = outside + 1i64; }
+                    else if (d.kind == SvgNodeKind.ClipRect) { if (!(raw in_box(d.bounds, x, y))) { outside = 1i64; } }
+                    else if (!(raw covers(asset, d, x, y))) { outside = 1i64; }
+                }
+            },
+            (SvgNodeKind.PopClip) { if ((masks == 0i64) && (outside > 0i64)) { outside = outside - 1i64; } },
+            (SvgNodeKind.Path) { if ((masks == 0i64) && (outside == 0i64)) { hit = raw covers(asset, d, x, y); } },
+            (SvgNodeKind.Stroke) { if ((masks == 0i64) && (outside == 0i64) && f.ok) { hit = raw on_line(asset, d, f, raw clamp64(scale_120, 1i64, 1048576i64), x, y); } },
+            (SvgNodeKind.Image) { if ((masks == 0i64) && (outside == 0i64)) { hit = raw on_picture(asset, d.stroke, x, y); } },
+            (*) { }
+        }
+        if (hit) { h = SvgHit{ hit: true, node: i, id_from: d.id_from, id_len: d.id_len }; }
+        i = i + 1i64;
+    }
+    pass h;
+};
+
+// A point of the viewport, in pixels with 6 fractional bits, in asset space.
+pub func:point_in_asset = Point(SvgFit:f, int64:x, int64:y) pure never fails {
+    if (!f.ok) { pass Point{ x: INT64_MOST, y: INT64_MOST }; }
+    // Points far outside stay so
+    int64:far = 1i64 << 60i64;
+    pass Point{ x: raw mul_div_round((raw clamp64(x, 0i64 - far, far)) - f.shift_x, 134217728i64, f.scale_x),
+                y: raw mul_div_round((raw clamp64(y, 0i64 - far, far)) - f.shift_y, 134217728i64, f.scale_y) };
+};

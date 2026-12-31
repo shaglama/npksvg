@@ -1,0 +1,111 @@
+mod:marker_expand;
+
+// Where markers go on a path: its vertices, and the direction at each.
+use "../contracts/svg_types.npk".*;
+use "../geom/curve_math.npk".{unit_vector};
+use "../geom/fixed_math.npk".*;
+use "../geom/path_arc_parser.npk".*;
+
+#[derive(Copy)]
+pub struct:Vertex = { int64:x; int64:y; Point:way; };      // the direction has a length of 1, with 30 fractional bits
+
+#[derive(Copy)]
+struct:Ways = { Point:into; Point:out; bool:some; };       // the directions in which a command begins and ends. `some` is false for one that goes nowhere
+
+func:way_between = Point(int64:x0, int64:y0, int64:x1, int64:y1) pure never fails { pass (raw unit_vector(x1 - x0, y1 - y0)); };
+
+func:goes = bool(Point:p) pure never fails { pass ((p.x != 0i64) || (p.y != 0i64)); };
+
+// Directions of the command c, which begins at (x, y).
+func:ways_of = Ways(PathCmd:c, int64:x, int64:y) pure never fails {
+    if (c.verb == PathVerb.Arc) {
+        EllipseArc:e = raw arc_of(x, y, c, LOCAL_MOST);
+        Ways:first = raw ways_of_curve(raw arc_piece(e, 0i64, c.x, c.y), x, y);
+        if ((!e.ok) || (e.pieces == 1i64)) { pass first; }
+        PathCmd:before = raw arc_piece(e, e.pieces - 2i64, c.x, c.y);
+        Ways:last = raw ways_of_curve(raw arc_piece(e, e.pieces - 1i64, c.x, c.y), before.x, before.y);
+        pass Ways{ into: first.into, out: last.out, some: first.some || last.some };
+    }
+    pass (raw ways_of_curve(c, x, y));
+};
+
+func:ways_of_curve = Ways(PathCmd:c, int64:x, int64:y) pure never fails {
+    Point:a = raw way_between(x, y, c.x, c.y);
+    Point:b = a;
+    if ((c.verb == PathVerb.Quad) || (c.verb == PathVerb.Cubic)) {
+        Point:u = raw way_between(x, y, c.x1, c.y1);
+        Point:v = is (c.verb == PathVerb.Cubic) : raw way_between(c.x2, c.y2, c.x, c.y) : raw way_between(c.x1, c.y1, c.x, c.y);
+        if (c.verb == PathVerb.Cubic) {
+            // A handle that lies on its end says nothing: then the other one does
+            if (!(raw goes(u))) { u = raw way_between(x, y, c.x2, c.y2); }
+            if (!(raw goes(v))) { v = raw way_between(c.x1, c.y1, c.x, c.y); }
+        }
+        if (raw goes(u)) { a = u; }
+        if (raw goes(v)) { b = v; }
+    }
+    pass Ways{ into: a, out: b, some: (raw goes(a)) || (raw goes(b)) };
+};
+
+// The direction between two: half of the angle.
+func:bisector = Point(Point:a, Point:b) pure never fails {
+    if (!(raw goes(a))) { pass b; }
+    if (!(raw goes(b))) { pass a; }
+    if ((raw abs64(a.x + b.x)) + (raw abs64(a.y + b.y)) > 1024i64) { pass (raw unit_vector(a.x + b.x, a.y + b.y)); }
+    // Straight back: the mean of two angles from 0 up to a whole turn
+    Point:s = is ((a.y > 0i64) || ((a.y == 0i64) && (a.x > 0i64))) : a : b;
+    pass Point{ x: 0i64 - s.y, y: s.x };
+};
+
+// Puts the vertices of path[from...to] into `out`, in their order.
+pub func:vertices_of = NIL(List<PathCmd>->:p, int64:from, int64:to, List<Vertex>->:out, int64:most) never fails {
+    int64:x = 0i64;
+    int64:y = 0i64;
+    Point:none = Point{ x: 0i64, y: 0i64 };
+    Point:before = none;            // the direction in which the last command ended
+    Point:first = none;             // and in which the shape began
+    int64:start = out.count;        // where the present shape begins in `out`
+    bool:still = false;             // the last command went nowhere
+    int64:i = from;
+    while (i < to) decreases (to - i) {
+        if (out.count >= most) { pass NIL; }
+        PathCmd:c = (<-p)[i];
+        if (c.verb == PathVerb.Move) {
+            before = none;
+            first = none;
+            still = false;
+            start = out.count;
+            drop list_push(out, Vertex{ x: c.x, y: c.y, way: none });
+        } else {
+            Ways:w = raw ways_of(c, x, y);
+            if (w.some) {
+                // The vertex behind which this begins
+                int64:at = out.count - 1i64;
+                // Behind a command that goes nowhere there is only the new direction
+                if (at >= start) { (<-out)[at].way = is (still) : w.into : raw bisector(before, w.into); }
+                // Those before it at the same place have had no direction yet
+                while (at > start) decreases (at - start) {
+                    at = at - 1i64;
+                    if (raw goes((<-out)[at].way)) { break; }
+                    (<-out)[at].way = w.into;
+                }
+                if (!(raw goes(first))) { first = w.into; }
+                before = w.out;
+            }
+            still = (!w.some);
+            if (c.verb == PathVerb.Close) {
+                // The end of a closed shape is its beginning: both have the direction between them
+                Point:m = raw bisector(before, first);
+                if ((!(raw goes(m))) && (start < out.count)) { m = (<-out)[out.count - 1i64].way; }
+                if ((start < out.count) && (raw goes(m))) { (<-out)[start].way = m; }
+                drop list_push(out, Vertex{ x: c.x, y: c.y, way: m });
+                before = none;
+                first = none;
+                start = out.count - 1i64;
+            } else { drop list_push(out, Vertex{ x: c.x, y: c.y, way: before }); }
+        }
+        x = c.x;
+        y = c.y;
+        i = i + 1i64;
+    }
+    pass NIL;
+};

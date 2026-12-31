@@ -1,0 +1,1699 @@
+mod:compile_svg;
+
+// A document becomes an asset. The tree of what it draws is gone through once, without recursion: every group, clip, mask, marker and picture that has something in it is an
+// entry of a list, which says what is still to be done there.
+use "../contracts/compiled_ir.npk".*;
+use "../contracts/ext_ports.npk".*;
+use "../contracts/svg_types.npk".*;
+use "../geom/affine.npk".*;
+use "../geom/curve_math.npk".*;
+use "../geom/fixed_math.npk".*;
+use "../geom/path_arc_parser.npk".*;
+use "../geom/stroke_dash_expand.npk".*;
+use "../geom/viewbox_affine.npk".*;
+use "../style/cascade_defs.npk".*;
+use "../style/css_color_vars.npk".*;
+use "../style/css_rules.npk".{spend};
+use "../xml/names.npk".*;
+use "../xml/svgz_inflate.npk".*;
+use "../xml/xml_tokenizer.npk".*;
+use "./asset_space.npk".*;
+use "./gradient_clip_mask.npk".*;
+use "./marker_expand.npk".*;
+use "./pattern_fill.npk".*;
+use "./text_image_hooks.npk".*;
+
+// What is left to do in a part of the tree
+#[derive(Copy)]
+struct:Open = {
+    int64:at; int64:stop;       // nodes of the tree
+    Affine:map;                 // from the units of these to those of the root
+    int64:node;                 // the one that this is about
+    int64:clips;                // that end with it
+    bool:layer;
+    bool:masked;                // this is what a mask shows
+    int64:mask;                 // still to come at the end of the layer: an element, or -1
+    int64:clip;                 // the same for a clipPath that is too much for a clip
+    bool:solid;                 // everything is black here, and only outlines count
+    int64:refers;               // the element whose content this is, or -1
+    int64:steps;                // digits, see Style.paint_order: what is still to be painted
+    bool:folded;                // the opacity goes into the paint
+    int64:vertices;             // how often a vertex was looked at for markers, and which vertices there are
+    int64:vertex_stop;
+    int64:vertex_from;
+    int64:runs;                 // of text, the same way
+    int64:run_stop;
+    int64:run_from;
+    int64:pattern;              // a place in SvgLowering.patterns, or -1: this goes through its tiles
+    int64:tile;                 // the next one, and how many there are
+    int64:tile_stop;
+    int64:id;                   // the element whose id its nodes have, or -1
+    bool:id_fixed;              // it is that of a use
+};
+
+#[derive(Copy)]
+struct:ParsedPath = { int64:from; int64:to; bool:arcs; int64:view_w; int64:view_h; int64:font_size; };      // in SvgLowering.parsed, for lengths in this view. from is -1 for none yet
+
+#[derive(Copy)]
+struct:Detached = { int64:element; int64:view_w; int64:view_h; int64:context; int64:node; };        // a tree that was made for a reference
+
+#[derive(Copy)]
+struct:Tiling = { PatternTiles:tiles; TileRange:range_of; int64:node; };     // a pattern that is being drawn, and the tree of its content
+
+#[derive(Copy)]
+struct:Picture = { int64:element; bool:ok; SvgImageKind:kind; int64:w; int64:h; int64:from; int64:len; int64:doc; };    // doc is a document of SvgWork, or -1
+
+pub struct:SvgLowering = {
+    AssetBuilder:out;
+    List<Open>:open;
+    int64:open_count;
+    List<ParsedPath>:shapes;        // one for each element
+    List<PathCmd>:parsed;
+    int64:shape_from;               // the present shape as it was read is parsed[shape_from...shape_to],
+    int64:shape_to;
+    List<PathCmd>:curves;           // and this is it without arcs
+    List<PathCmd>:texts;            // the outlines of all texts that are open
+    List<PlacedRun>:runs;
+    List<Vertex>:vertices;
+    List<Affine>:places;            // where the nodes of the tree are, from their units to those of the root
+    List<Detached>:detached;
+    List<Picture>:pictures;
+    List<Tiling>:patterns;
+    List<int64>:line;               // what is stroked, and the outline of that
+    List<int64>:border;
+    List<int64>:lengths;            // of dashes
+    List<int64>:box_nodes;          // the groups whose boxes are being made, and these
+    List<Box>:boxes;
+    List<int64>:ids;                // where the ids of elements are in the section Bytes, as pairs. -1 for none yet
+    TextLayout:text;
+    List<uint8>:loaded;             // a picture
+    int64:pixels;                   // that are left
+    int64:shown;                    // the elements of the trees of clips, masks, markers and patterns, for each time after the first that they were shown
+    bool:keep_ids;
+};
+
+fixed Open:NOTHING_OPEN = Open{
+    at: 0i64, stop: 0i64, map: IDENTITY, node: -1i64, clips: 0i64, layer: false, masked: false, mask: -1i64, clip: -1i64, solid: false, refers: -1i64, steps: 0i64, folded: false,
+    vertices: 0i64, vertex_stop: 0i64, vertex_from: 0i64, runs: 0i64, run_stop: 0i64, run_from: 0i64, pattern: -1i64, tile: 0i64, tile_stop: 0i64, id: -1i64, id_fixed: false };
+
+pub func:svg_lowering = SvgLowering(AssetSpace:s, SvgBudget:b, bool:keep_ids) never fails {
+    pass SvgLowering{
+        out: raw asset_builder(s, b), open: raw list_init::<Open>(6i64), open_count: 0i64, shapes: raw list_init::<ParsedPath>(24i64), parsed: raw list_init::<PathCmd>(32i64), shape_from: 0i64, shape_to: 0i64,
+        curves: raw list_init::<PathCmd>(32i64), texts: raw list_init::<PathCmd>(16i64), runs: raw list_init::<PlacedRun>(4i64), vertices: raw list_init::<Vertex>(16i64),
+        places: raw list_init::<Affine>(32i64), detached: raw list_init::<Detached>(4i64), pictures: raw list_init::<Picture>(4i64), patterns: raw list_init::<Tiling>(1i64), line: raw list_init::<int64>(224i64),
+        border: raw list_init::<int64>(224i64), lengths: raw list_init::<int64>(4i64), box_nodes: raw list_init::<int64>(8i64), boxes: raw list_init::<Box>(8i64),
+        ids: raw list_init::<int64>(16i64), text: raw text_layout(), loaded: raw list_init::<uint8>(16i64), pixels: b.max_image_pixels, shown: 0i64, keep_ids: keep_ids };
+};
+
+func:push_open = NIL(SvgWork->:w, SvgLowering->:l, Open:o) never fails {
+    if (l.open_count < l.open.count) { l.open[l.open_count] = o; } else { drop list_push(@l.open, o); }
+    l.open_count = l.open_count + 1i64;
+    // References inside of what references show
+    if (o.refers >= 0i64) {
+        int64:n = 0i64;
+        int64:i = 0i64;
+        while (i < l.open_count) decreases (l.open_count - i) { if (l.open[i].refers >= 0i64) { n = n + 1i64; } i = i + 1i64; }
+        if (n > w.budget.max_use_depth) { drop exceeded(w, o.refers); }
+    }
+    pass NIL;
+};
+
+func:is_referred = bool(SvgLowering->:l, int64:element) never fails {
+    int64:i = 0i64;
+    while (i < l.open_count) decreases (l.open_count - i) {
+        if (l.open[i].refers == element) { pass true; }
+        i = i + 1i64;
+    }
+    pass false;
+};
+
+// Counts the elements of a tree that is shown once more.
+func:show_again = NIL(SvgWork->:w, SvgLowering->:l, int64:node) never fails {
+    l.shown = l.shown + (w.tree[node].last - node);
+    if (w.tree.count + l.shown > w.budget.max_expanded_nodes) { drop exceeded(w, w.tree[node].element); }
+    pass NIL;
+};
+
+// How many things of so many bytes there is still room for.
+func:room_for = int64(SvgWork->:w, SvgLowering->:l, int64:size) never fails { pass (raw max64(w.budget.max_arena_bytes - (raw arena_bytes(w, l)), 0i64)) / (raw max64(size, 1i64)); };
+
+fixed int64:COMMAND_BYTES = 56i64;      // of a PathCmd, and of the numbers of a curve that is stroked
+
+// The tree of a clipPath, mask or marker. It is made once for each view and context.
+func:tree_of = int64(SvgWork->:w, SvgLowering->:l, int64:element, int64:view_w, int64:view_h, int64:context) never fails {
+    int64:i = l.detached.count;
+    int64:least = raw max64(0i64, i - 32i64);
+    while (i > least) decreases (i - least) {
+        i = i - 1i64;
+        Detached:d = l.detached[i];
+        if ((d.element == element) && (d.view_w == view_w) && (d.view_h == view_h) && (d.context == context)) {
+            drop show_again(w, l, d.node);
+            pass d.node;
+        }
+    }
+    int64:node = raw expand_detached(w, element, view_w, view_h, context);
+    drop list_push(@l.detached, Detached{ element: element, view_w: view_w, view_h: view_h, context: context, node: node });
+    pass node;
+};
+
+// How many commands the next outline may have, which is copied once.
+func:most_commands = int64(SvgWork->:w, SvgLowering->:l) never fails { pass (raw min64(raw max64(l.out.commands, 0i64), raw room_for(w, l, 2i64 * COMMAND_BYTES))); };
+
+// --- Shapes
+
+func:attribute = int64(SvgWork->:w, TreeNode:n, int64:name, int64:whole, int64:otherwise) never fails {
+    pass (raw length_attribute(w, n.element, name, n.style, whole, otherwise));
+};
+
+// Puts the outline of a shape into l.curves, without arcs, in its own units. `m` says how exact it has to be.
+func:load_shape = NIL(SvgWork->:w, SvgLowering->:l, int64:node, Affine:m) never fails {
+    TreeNode:n = w.tree[node];
+    int64:tag = w.xml.nodes[n.element].tag;
+    while (l.shapes.count <= n.element) decreases (n.element - l.shapes.count + 1i64) { drop list_push(@l.shapes, ParsedPath{ from: -1i64, to: 0i64, arcs: false, view_w: 0i64, view_h: 0i64, font_size: 0i64 }); }
+    ParsedPath:p = l.shapes[n.element];
+    int64:font_size = w.styles[n.style].font_size;
+    bool:fixed_size = ((tag == TAG_PATH) || (tag == TAG_POLYLINE) || (tag == TAG_POLYGON));
+    if ((p.from < 0i64) || ((!fixed_size) && ((p.view_w != n.view_w) || (p.view_h != n.view_h) || (p.font_size != font_size)))) {
+        p = ParsedPath{ from: l.parsed.count, to: 0i64, arcs: false, view_w: n.view_w, view_h: n.view_h, font_size: font_size };
+        int64:most = l.parsed.count + (raw min64(w.budget.max_contour_cmds, raw room_for(w, l, 2i64 * COMMAND_BYTES)));
+        PathEnd:how = PathEnd.Whole;
+        int64:used = w.text.used;
+        if (tag == TAG_PATH) {
+            int64:a = raw attribute_of(@w.xml, n.element, ATTR_D);
+            if (a >= 0i64) { how = raw parse_svg_path_d(w.text.bytes[0i64...used], w.xml.attrs[a].from, w.xml.attrs[a].to, @l.parsed, most); }
+        }
+        else if ((tag == TAG_POLYLINE) || (tag == TAG_POLYGON)) {
+            int64:a = raw attribute_of(@w.xml, n.element, ATTR_POINTS);
+            if (a >= 0i64) { how = raw points_to_path_cmds(w.text.bytes[0i64...used], w.xml.attrs[a].from, w.xml.attrs[a].to, tag == TAG_POLYGON, @l.parsed, most); }
+        }
+        else if (tag == TAG_RECT) {
+            int64:width = raw attribute(w, n, ATTR_WIDTH, n.view_w, 0i64);
+            int64:height = raw attribute(w, n, ATTR_HEIGHT, n.view_h, 0i64);
+            int64:rx = raw attribute(w, n, ATTR_RX, n.view_w, -1i64);
+            int64:ry = raw attribute(w, n, ATTR_RY, n.view_h, -1i64);
+            // One that isn't given is like the other
+            if (rx < 0i64) { rx = ry; }
+            if (ry < 0i64) { ry = rx; }
+            drop rect_to_path_cmds(raw attribute(w, n, ATTR_X, n.view_w, 0i64), raw attribute(w, n, ATTR_Y, n.view_h, 0i64), width, height, raw max64(rx, 0i64), raw max64(ry, 0i64), @l.parsed);
+        }
+        else if (tag == TAG_LINE) {
+            drop list_push(@l.parsed, raw move_to(raw attribute(w, n, ATTR_X1, n.view_w, 0i64), raw attribute(w, n, ATTR_Y1, n.view_h, 0i64)));
+            drop list_push(@l.parsed, raw line_to(raw attribute(w, n, ATTR_X2, n.view_w, 0i64), raw attribute(w, n, ATTR_Y2, n.view_h, 0i64)));
+        }
+        else {
+            int64:rx = 0i64;
+            int64:ry = 0i64;
+            if (tag == TAG_CIRCLE) {
+                rx = raw attribute(w, n, ATTR_R, raw view_diagonal(n.view_w, n.view_h), 0i64);
+                ry = rx;
+            } else {
+                rx = raw attribute(w, n, ATTR_RX, n.view_w, -1i64);
+                ry = raw attribute(w, n, ATTR_RY, n.view_h, -1i64);
+                if (rx < 0i64) { rx = ry; }
+                if (ry < 0i64) { ry = rx; }
+            }
+            drop ellipse_to_path_cmds(raw attribute(w, n, ATTR_CX, n.view_w, 0i64), raw attribute(w, n, ATTR_CY, n.view_h, 0i64), rx, ry, @l.parsed);
+        }
+        if (how == PathEnd.TooLong) { drop exceeded(w, n.element); }
+        p.to = l.parsed.count;
+        int64:i = p.from;
+        while (i < p.to) decreases (p.to - i) { if (l.parsed[i].verb == PathVerb.Arc) { p.arcs = true; } i = i + 1i64; }
+        l.shapes[n.element] = p;
+    }
+    drop list_clear(@l.curves);
+    l.shape_from = p.from;
+    l.shape_to = p.to;
+    l.out.reading = l.out.reading - (p.to - p.from);
+    if (l.out.reading < 0i64) {
+        l.out.full = true;
+        pass NIL;
+    }
+    int64:tolerance = is (p.arcs) : raw local_tolerance(l.out.space, m) : 1i64;
+    int64:most = raw room_for(w, l, COMMAND_BYTES);
+    int64:x = 0i64;
+    int64:y = 0i64;
+    int64:i = p.from;
+    while (i < p.to) decreases (p.to - i) {
+        if (l.curves.count > most) {
+            l.out.full = true;
+            pass NIL;
+        }
+        PathCmd:c = l.parsed[i];
+        if (c.verb == PathVerb.Arc) {
+            EllipseArc:e = raw arc_of(x, y, c, tolerance);
+            int64:k = 0i64;
+            while (k < e.pieces) decreases (e.pieces - k) { drop list_push(@l.curves, raw arc_piece(e, k, c.x, c.y)); k = k + 1i64; }
+        } else { drop list_push(@l.curves, c); }
+        x = c.x;
+        y = c.y;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// The box around list[from...to] when m maps its units, together with b.
+func:with_path = Box(Box:b, List<PathCmd>->:list, int64:from, int64:to, Affine:m) never fails {
+    Box:r = b;
+    Point:p = Point{ x: 0i64, y: 0i64 };
+    Point:start = p;
+    int64:i = from;
+    while (i < to) decreases (to - i) {
+        PathCmd:c = (<-list)[i];
+        Point:q = raw apply(m, c.x, c.y);
+        if (c.verb == PathVerb.Move) { start = q; }
+        else if (c.verb == PathVerb.Close) { q = start; }
+        else {
+            PathCmd:d = raw line_to(raw clamp64(q.x, -LOCAL_MOST, LOCAL_MOST), raw clamp64(q.y, -LOCAL_MOST, LOCAL_MOST));
+            d.verb = c.verb;
+            if (c.verb != PathVerb.Line) {
+                Point:u = raw apply(m, c.x1, c.y1);
+                Point:v = raw apply(m, c.x2, c.y2);
+                d.x1 = raw clamp64(u.x, -LOCAL_MOST, LOCAL_MOST);
+                d.y1 = raw clamp64(u.y, -LOCAL_MOST, LOCAL_MOST);
+                d.x2 = raw clamp64(v.x, -LOCAL_MOST, LOCAL_MOST);
+                d.y2 = raw clamp64(v.y, -LOCAL_MOST, LOCAL_MOST);
+            }
+            r = raw with_curve(r, raw curve_of(raw clamp64(p.x, -LOCAL_MOST, LOCAL_MOST), raw clamp64(p.y, -LOCAL_MOST, LOCAL_MOST), d));
+        }
+        p = q;
+        i = i + 1i64;
+    }
+    pass r;
+};
+
+func:with_box = Box(Box:b, Box:c, Affine:m) pure never fails {
+    if ((c.x0 > c.x1) || (c.y0 > c.y1)) { pass b; }
+    Point:p = raw apply(m, c.x0, c.y0);
+    Point:q = raw apply(m, c.x1, c.y0);
+    Point:r = raw apply(m, c.x1, c.y1);
+    Point:s = raw apply(m, c.x0, c.y1);
+    pass (raw with_point(raw with_point(raw with_point(raw with_point(b, p.x, p.y), q.x, q.y), r.x, r.y), s.x, s.y));
+};
+
+// Where a picture goes: x, y, width and height, which may come from the picture itself.
+func:picture_box = Box(SvgWork->:w, TreeNode:n, int64:own_w, int64:own_h) never fails {
+    int64:x = raw attribute(w, n, ATTR_X, n.view_w, 0i64);
+    int64:y = raw attribute(w, n, ATTR_Y, n.view_h, 0i64);
+    int64:width = raw attribute(w, n, ATTR_WIDTH, n.view_w, -1i64);
+    int64:height = raw attribute(w, n, ATTR_HEIGHT, n.view_h, -1i64);
+    if ((width < 0i64) && (height < 0i64)) {
+        width = own_w;
+        height = own_h;
+    }
+    if (width < 0i64) { width = raw mul_div_round(height, own_w, own_h); }
+    if (height < 0i64) { height = raw mul_div_round(width, own_h, own_w); }
+    pass Box{ x0: x, y0: y, x1: x + width, y1: y + height };
+};
+
+// The box around what a node draws, in its own units, without strokes, clips and masks. That of a group is around the boxes of what is in it, as in browsers, and so may be
+// larger than needed when these are turned.
+func:box_of_node<H: SvgHooks> = Box(SvgWork->:w, SvgLowering->:l, H->:hooks, int64:node) never fails {
+    drop list_clear(@l.box_nodes);
+    drop list_clear(@l.boxes);
+    int64:last = w.tree[node].last;
+    Box:done = EMPTY_BOX;
+    int64:i = node;
+    while ((!l.out.full) && (w.status.code == SvgError.None)) unbounded {
+        // Groups that end here go into those around them
+        while (l.box_nodes.count > 0i64) decreases l.box_nodes.count {
+            int64:g = l.box_nodes[l.box_nodes.count - 1i64];
+            if (w.tree[g].last > i) { break; }
+            done = l.boxes[l.boxes.count - 1i64];
+            discard(raw list_pop(@l.box_nodes));
+            discard(raw list_pop(@l.boxes));
+            if (l.boxes.count > 0i64) { l.boxes[l.boxes.count - 1i64] = raw with_box(l.boxes[l.boxes.count - 1i64], done, w.tree[g].map); }
+        }
+        if (i >= last) { break; }
+        TreeNode:n = w.tree[i];
+        l.out.reading = l.out.reading - 1i64;
+        if (l.out.reading < 0i64) { l.out.full = true; }
+        Box:b = EMPTY_BOX;
+        pick (n.kind) {
+            (TreeKind.Group) {
+                drop list_push(@l.box_nodes, i);
+                drop list_push(@l.boxes, EMPTY_BOX);
+            },
+            (TreeKind.Shape) {
+                drop load_shape(w, l, i, l.places[node]);
+                b = raw with_path(EMPTY_BOX, @l.curves, 0i64, l.curves.count, IDENTITY);
+            },
+            (TreeKind.Text) {
+                if (raw lay_out_text(w, @l.text, hooks, n.element, n.style, n.view_w, n.view_h, raw most_commands(w, l))) { b = raw with_path(EMPTY_BOX, @l.text.outline, 0i64, l.text.outline.count, IDENTITY); }
+                else { l.out.full = true; }
+            },
+            (TreeKind.Image) {
+                int64:k = raw picture_of(w, l, hooks, n.element);
+                if (l.pictures[k].ok) { b = raw picture_box(w, n, l.pictures[k].w, l.pictures[k].h); }
+            }
+        }
+        if (n.kind != TreeKind.Group) {
+            if (i == node) { pass b; }
+            l.boxes[l.boxes.count - 1i64] = raw with_box(l.boxes[l.boxes.count - 1i64], b, n.map);
+        }
+        i = i + 1i64;
+    }
+    pass done;
+};
+
+// --- Paints
+
+// What `paint` of the node `node` is. The box is only looked for when a gradient needs it.
+func:resolve_paint<H: SvgHooks> = PaintRef(SvgWork->:w, SvgLowering->:l, H->:hooks, int64:node, Style:own, Paint:paint, int64:alpha) never fails {
+    int64:at = node;
+    Style:s = own;
+    Paint:p = paint;
+    int64:up = 0i64;
+    while ((p.kind == PaintKind.ContextFill) || (p.kind == PaintKind.ContextStroke)) decreases (w.tree.count - up) {
+        int64:around = w.tree[at].context;
+        if ((around < 0i64) || (up >= w.tree.count)) { pass PAINT_NOTHING; }
+        s = w.styles[w.tree[around].style];
+        p = is (p.kind == PaintKind.ContextFill) : s.fill : s.stroke;
+        at = around;
+        up = up + 1i64;
+    }
+    if (p.kind == PaintKind.None) { pass PAINT_NOTHING; }
+    if ((p.kind == PaintKind.Url) && (p.node >= 0i64)) {
+        int64:tag = w.xml.nodes[p.node].tag;
+        if (tag == TAG_PATTERN) {
+            // A pattern in itself paints nothing
+            if (raw is_referred(l, p.node)) { pass PAINT_NOTHING; }
+            PaintRef:q = PAINT_NOTHING;
+            q.some = (alpha > 0i64);
+            q.alpha = alpha;
+            q.pattern = p.node;
+            q.about = at;
+            q.index = is (p.slot < 0i64) : -1i64 : raw with_current_color(@w.paints, p.slot, s.color);
+            pass q;
+        }
+        else {
+            TreeNode:n = w.tree[at];
+            Affine:m = l.places[at];
+            Box:b = EMPTY_BOX;
+            if (raw gradient_needs_box(w, p.node)) { b = raw box_of_node(w, l, hooks, at); }
+            PaintRef:g = raw gradient_paint(w, @l.out, p.node, m, b, n.view_w, n.view_h, alpha);
+            if (g.some) { pass g; }
+        }
+    }
+    if (p.slot < 0i64) { pass PAINT_NOTHING; }
+    int64:slot = raw with_current_color(@w.paints, p.slot, s.color);
+    pass (raw slot_paint(w, slot, alpha));
+};
+
+func:slot_paint = PaintRef(SvgWork->:w, int64:slot, int64:alpha) never fails {
+    SvgPaintSlot:q = w.paints.slots[slot];
+    if ((q.kind == SvgSlotKind.None) || ((q.kind == SvgSlotKind.Literal) && (q.color < 16777216u32))) { pass PAINT_NOTHING; }
+    pass (raw plain_paint(SvgPaintKind.Slot, slot, alpha));
+};
+
+func:gradient_needs_box = bool(SvgWork->:w, int64:gradient) never fails {
+    int64:e = gradient;
+    int64:i = 0i64;
+    while ((e >= 0i64) && (i < 64i64)) decreases (64i64 - i) {
+        int64:a = raw attribute_of(@w.xml, e, ATTR_GRADIENT_UNITS);
+        if (a >= 0i64) { pass (raw in_box_units(w, a, true)); }
+        e = raw target_of(w, e);
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+// --- Ids
+
+func:id_span = Span(SvgWork->:w, SvgLowering->:l, int64:element) never fails {
+    Span:none = Span{ from: 0i64, to: 0i64 };
+    if ((element < 0i64) || (!l.keep_ids)) { pass none; }
+    while (l.ids.count <= (2i64 * element) + 1i64) decreases ((2i64 * element) + 2i64 - l.ids.count) { drop list_push(@l.ids, -1i64); }
+    if (l.ids[2i64 * element] < 0i64) {
+        int64:a = raw attribute_of(@w.xml, element, ATTR_ID);
+        int64:from = l.out.bytes.count;
+        if (a >= 0i64) {
+            int64:i = w.xml.attrs[a].from;
+            while (i < w.xml.attrs[a].to) decreases (w.xml.attrs[a].to - i) { drop list_push(@l.out.bytes, w.text.bytes[i]); i = i + 1i64; }
+        }
+        l.ids[2i64 * element] = from;
+        l.ids[(2i64 * element) + 1i64] = l.out.bytes.count - from;
+    }
+    pass Span{ from: l.ids[2i64 * element], to: l.ids[(2i64 * element) + 1i64] };
+};
+
+func:with_id = SvgDrawNode(SvgWork->:w, SvgLowering->:l, SvgDrawNode:n, int64:element) never fails {
+    SvgDrawNode:m = n;
+    Span:s = raw id_span(w, l, element);
+    m.id_from = s.from;
+    m.id_len = s.to;
+    pass m;
+};
+
+// --- Painting
+
+func:painted_node = SvgDrawNode(SvgNodeKind:kind, PaintRef:p, bool:even_odd) pure never fails {
+    SvgDrawNode:n = PLAIN_NODE;
+    n.kind = kind;
+    n.even_odd = even_odd;
+    n.paint_kind = p.kind;
+    n.paint = p.index;
+    n.alpha = p.alpha;
+    pass n;
+};
+
+// What an element with the style s is filled or stroked with. It may look for the box of another one, and uses l.curves for that.
+func:fill_paint<H: SvgHooks> = PaintRef(SvgWork->:w, SvgLowering->:l, H->:hooks, Open:o, Style:s) never fails {
+    if (o.solid) { pass (raw plain_paint(SvgPaintKind.Slot, 1i64, Q16)); }
+    pass (raw resolve_paint(w, l, hooks, o.node, s, s.fill, is (o.folded) : raw times_alpha(s.fill_opacity, s.opacity) : s.fill_opacity));
+};
+
+func:stroke_paint<H: SvgHooks> = PaintRef(SvgWork->:w, SvgLowering->:l, H->:hooks, Open:o, Style:s) never fails {
+    pass (raw resolve_paint(w, l, hooks, o.node, s, s.stroke, is (o.folded) : raw times_alpha(s.stroke_opacity, s.opacity) : s.stroke_opacity));
+};
+
+// Fills list[from...to], which is in the units of the entry `o`.
+func:fill_outline<H: SvgHooks> = NIL(SvgWork->:w, SvgLowering->:l, H->:hooks, Open:o, Style:s, PaintRef:p, List<PathCmd>->:list, int64:from, int64:to) never fails {
+    drop begin_outline(@l.out);
+    drop add_path(@l.out, list, from, to, o.map, false);
+    drop paint_present(w, l, hooks, o, p, is (o.solid) : s.clip_even_odd : s.fill_even_odd);
+    pass NIL;
+};
+
+// Paints the outline that was put into the asset last.
+func:paint_present<H: SvgHooks> = NIL(SvgWork->:w, SvgLowering->:l, H->:hooks, Open:o, PaintRef:p, bool:even_odd) never fails {
+    if (p.pattern >= 0i64) {
+        drop begin_pattern(w, l, hooks, o, p, even_odd);
+        pass NIL;
+    }
+    discard(raw put_outline_node(@l.out, raw with_id(w, l, raw painted_node(SvgNodeKind.Path, p, even_odd), o.id)));
+    pass NIL;
+};
+
+// Puts list[from...to] into l.line, as stroke_dash_expand wants it.
+func:write_line = NIL(SvgLowering->:l, List<PathCmd>->:list, int64:from, int64:to) never fails {
+    drop list_clear(@l.line);
+    int64:i = from;
+    while (i < to) decreases (to - i) {
+        PathCmd:c = (<-list)[i];
+        pick (c.verb) {
+            (PathVerb.Move) { drop list_push(@l.line, CMD_MOVE); },
+            (PathVerb.Quad) { drop list_push(@l.line, CMD_QUAD); drop list_push(@l.line, c.x1); drop list_push(@l.line, c.y1); },
+            (PathVerb.Cubic) {
+                drop list_push(@l.line, CMD_CUBIC);
+                drop list_push(@l.line, c.x1); drop list_push(@l.line, c.y1); drop list_push(@l.line, c.x2); drop list_push(@l.line, c.y2);
+            },
+            (PathVerb.Close) { drop list_push(@l.line, CMD_CLOSE); },
+            (*) { drop list_push(@l.line, CMD_LINE); }
+        }
+        if (c.verb != PathVerb.Close) { drop list_push(@l.line, c.x); drop list_push(@l.line, c.y); }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:path_length_attribute = int64(SvgWork->:w, int64:element) never fails {
+    int64:a = raw attribute_of(@w.xml, element, ATTR_PATH_LENGTH);
+    if (a < 0i64) { pass -1i64; }
+    Decimal:d = raw parse_decimal_fixed(w.text.bytes[0i64...w.text.used], w.xml.attrs[a].from, w.xml.attrs[a].to, LOCAL_BITS);
+    pass (is (d.ok && (d.value >= 0i64)) : d.value : -1i64);
+};
+
+// Strokes list[from...to]: the outline of that goes into l.border, and how long it is comes back. Its width and dashes are lengths of the node `node`.
+#[derive(Copy)]
+struct:Stroked = { int64:used; int64:width; int64:offset; int64:said_length; };
+
+func:make_stroke = Stroked(SvgWork->:w, SvgLowering->:l, int64:node, Affine:m, Style:s, List<PathCmd>->:list, int64:from, int64:to) never fails {
+    TreeNode:t = w.tree[node];
+    int64:diagonal = raw view_diagonal(t.view_w, t.view_h);
+    Stroked:k = Stroked{ used: 0i64, width: raw length_in(s.stroke_width, s.font_size, diagonal), offset: raw length_in(s.dash_offset, s.font_size, diagonal),
+                         said_length: raw path_length_attribute(w, t.element) };
+    if (k.width <= 0i64) { pass k; }
+    drop list_clear(@l.lengths);
+    l.out.reading = l.out.reading - s.dash_count;
+    if (l.out.reading < 0i64) {
+        l.out.full = true;
+        pass k;
+    }
+    int64:i = 0i64;
+    while (i < s.dash_count) decreases (s.dash_count - i) { drop list_push(@l.lengths, raw length_in(w.dashes[s.dash_from + i], s.font_size, diagonal)); i = i + 1i64; }
+    if (s.non_scaling) { pass k; }
+    if (to - from > (raw room_for(w, l, COMMAND_BYTES))) {
+        l.out.full = true;
+        pass k;
+    }
+    drop write_line(l, list, from, to);
+    StrokeStyle:style = StrokeStyle{ half: k.width >> 1i64, cap: s.cap, join: s.join, miter: s.miter, dash_offset: k.offset, path_length: k.said_length, tolerance: raw local_tolerance(l.out.space, m) };
+    StrokeResult:r = StrokeResult{ ok: false, used: 0i64 };
+    int64:room = raw max64(224i64, l.border.count);
+    // As many numbers as all commands that are left could have
+    int64:most = raw max64(raw min64(5i64 * (raw max64(l.out.commands, 0i64)), (raw room_for(w, l, 8i64)) + l.border.count), 1024i64);
+    while ((!r.ok) && (!l.out.full)) unbounded {
+        while (l.border.count < room) decreases (room - l.border.count) { drop list_push(@l.border, 0i64); }
+        r = raw expand_stroke_to_filled_contours(l.line[0i64...l.line.count], style, l.lengths[0i64...l.lengths.count], l.border[0i64...l.border.count], raw max64(l.out.commands, 1024i64));
+        if ((!r.ok) && (room >= most)) { l.out.full = true; }
+        room = raw min64(room * 4i64, raw max64(most, room));
+    }
+    k.used = is (r.ok) : r.used : 0i64;
+    pass k;
+};
+
+func:stroke_outline<H: SvgHooks> = NIL(SvgWork->:w, SvgLowering->:l, H->:hooks, Open:o, Style:s, PaintRef:p, List<PathCmd>->:list, int64:from, int64:to) never fails {
+    Stroked:k = raw make_stroke(w, l, o.node, o.map, s, list, from, to);
+    if ((k.width <= 0i64) || l.out.full) { pass NIL; }
+    drop begin_outline(@l.out);
+    if (s.non_scaling) {
+        // A pattern has no place in such a line
+        PaintRef:q = p;
+        if (p.pattern >= 0i64) {
+            w.features = w.features | SVG_HAS_PATTERN;
+            if (p.index < 0i64) { pass NIL; }
+            q = raw plain_paint(SvgPaintKind.Slot, p.index, p.alpha);
+        }
+        drop put_fixed_stroke(w, l, o, s, list, from, to, q, k.width, k.offset, k.said_length);
+        pass NIL;
+    }
+    drop add_numbers(@l.out, @l.border, 0i64, k.used, o.map);
+    drop paint_present(w, l, hooks, o, p, false);
+    pass NIL;
+};
+
+func:put_word = NIL(List<uint32>->:list, int64:v) never fails { drop list_push(list, (v & 4294967295i64) =>! uint32); pass NIL; };
+
+// A stroke whose width doesn't change with the size of the drawing: its line goes into the asset, and how it is stroked.
+func:put_fixed_stroke = NIL(SvgWork->:w, SvgLowering->:l, Open:o, Style:s, List<PathCmd>->:list, int64:from, int64:to, PaintRef:p, int64:width, int64:offset, int64:said_length) never fails {
+    drop add_path(@l.out, list, from, to, o.map, true);
+    int64:place = l.out.strokes.count / STROKE_WORDS;
+    int64:num = 1i64;
+    int64:den = 1i64;
+    if ((said_length >= 0i64) && (l.lengths.count > 0i64)) {
+        drop write_line(l, list, from, to);
+        num = is (said_length == 0i64) : TURN : raw path_length_of(l.line[0i64...l.line.count], raw local_tolerance(l.out.space, o.map));
+        den = raw max64(said_length, 1i64);
+    }
+    drop put_word(@l.out.strokes, raw clamp64((width + 128i64) >> 8i64, 0i64, 4294967295i64));
+    drop put_word(@l.out.strokes, (s.cap =>! int64) | ((s.join =>! int64) << 4i64));
+    drop put_word(@l.out.strokes, s.miter);
+    drop put_word(@l.out.strokes, raw clamp64((raw mul_div_round(offset, num, den)) >> 8i64, -2147483647i64, 2147483647i64));
+    drop put_word(@l.out.strokes, l.out.dashes.count);
+    drop put_word(@l.out.strokes, l.lengths.count);
+    int64:i = 0i64;
+    while (i < l.lengths.count) decreases (l.lengths.count - i) { drop put_word(@l.out.dashes, raw clamp64((raw mul_div_round(l.lengths[i], num, den)) >> 8i64, 0i64, 4294967295i64)); i = i + 1i64; }
+    l.out.commands = l.out.commands - l.lengths.count;
+    if (l.out.commands < 0i64) { l.out.full = true; }
+    SvgDrawNode:n = raw painted_node(SvgNodeKind.Stroke, p, false);
+    n.stroke = place;
+    l.out.flags = l.out.flags | ASSET_SCALES;
+    discard(raw put_outline_node(@l.out, raw with_id(w, l, n, o.id)));
+    pass NIL;
+};
+
+// --- Clips
+
+// Pushes a clip with the rectangle b, which is in units that m maps to those of the root.
+func:clip_to_box = NIL(SvgLowering->:l, Box:b, Affine:m) never fails {
+    SvgDrawNode:n = PLAIN_NODE;
+    Point:p = raw to_asset(l.out.space, m, b.x0, b.y0);
+    Point:q = raw to_asset(l.out.space, m, b.x1, b.y1);
+    if (((m.b == 0i64) && (m.c == 0i64)) || ((m.a == 0i64) && (m.d == 0i64))) {
+        n.kind = SvgNodeKind.ClipRect;
+        Box:g = l.out.space.guard;
+        n.bounds = Box{ x0: raw clamp64(raw min64(p.x, q.x), g.x0, g.x1), y0: raw clamp64(raw min64(p.y, q.y), g.y0, g.y1),
+                        x1: raw clamp64(raw max64(p.x, q.x), g.x0, g.x1), y1: raw clamp64(raw max64(p.y, q.y), g.y0, g.y1) };
+        discard(raw put_node(@l.out, n));
+        pass NIL;
+    }
+    drop list_clear(@l.curves);
+    drop rect_to_path_cmds(b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0, 0i64, 0i64, @l.curves);
+    drop begin_outline(@l.out);
+    drop add_path(@l.out, @l.curves, 0i64, l.curves.count, m, false);
+    n.kind = SvgNodeKind.ClipPath;
+    if (!(raw put_outline_node(@l.out, n))) {
+        // Nothing of it is left: a clip that shows nothing
+        n.kind = SvgNodeKind.ClipRect;
+        discard(raw put_node(@l.out, n));
+    }
+    pass NIL;
+};
+
+#[derive(Copy)]
+enum:ClipForm = { Nothing; Simple; Complex; };
+
+fixed int64:MOST_CLIP_SHAPES = 64i64;
+
+// Whether the tree of a clipPath is one outline, or outlines that can be put together: with one rule for all of them, and none over another.
+func:clip_form<H: SvgHooks> = ClipForm(SvgWork->:w, SvgLowering->:l, H->:hooks, int64:node) never fails {
+    TreeNode:top = w.tree[node];
+    if (w.styles[top.style].clip_path != NO_REFERENCE) { pass ClipForm.Complex; }
+    int64:shapes = 0i64;
+    bool:even_odd = false;
+    int64[256]:boxes = [];
+    int64:i = node + 1i64;
+    while (i < top.last) decreases (top.last - i) {
+        TreeNode:n = w.tree[i];
+        Style:s = w.styles[n.style];
+        if (s.clip_path != NO_REFERENCE) { pass ClipForm.Complex; }
+        if (n.clipped) { pass ClipForm.Complex; }
+        if (((n.kind == TreeKind.Shape) || (n.kind == TreeKind.Text)) && (!s.unseen)) {
+            if ((shapes > 0i64) && (even_odd != s.clip_even_odd)) { pass ClipForm.Complex; }
+            if (shapes >= MOST_CLIP_SHAPES) { pass ClipForm.Complex; }
+            even_odd = s.clip_even_odd;
+            // Its box in the units of the clipPath. A single one is never compared
+            Affine:m = raw map_inside(w, node, i);
+            Box:b = EMPTY_BOX;
+            if (n.kind == TreeKind.Shape) {
+                drop load_shape(w, l, i, IDENTITY);
+                b = raw with_path(EMPTY_BOX, @l.curves, 0i64, l.curves.count, m);
+            } else {
+                if (!(raw lay_out_text(w, @l.text, hooks, n.element, n.style, n.view_w, n.view_h, raw most_commands(w, l)))) { l.out.full = true; }
+                b = raw with_path(EMPTY_BOX, @l.text.outline, 0i64, l.text.outline.count, m);
+            }
+            int64:k = 0i64;
+            while (k < shapes) decreases (shapes - k) {
+                if ((b.x0 < boxes[(4i64 * k) + 2i64]) && (b.x1 > boxes[4i64 * k]) && (b.y0 < boxes[(4i64 * k) + 3i64]) && (b.y1 > boxes[(4i64 * k) + 1i64])) { pass ClipForm.Complex; }
+                k = k + 1i64;
+            }
+            boxes[4i64 * shapes] = b.x0;
+            boxes[(4i64 * shapes) + 1i64] = b.y0;
+            boxes[(4i64 * shapes) + 2i64] = b.x1;
+            boxes[(4i64 * shapes) + 3i64] = b.y1;
+            shapes = shapes + 1i64;
+        }
+        i = i + 1i64;
+    }
+    pass (is (shapes == 0i64) : ClipForm.Nothing : ClipForm.Simple);
+};
+
+// The map from the units of the node `inner` to those of what is in the node `outer`, which is around it.
+func:map_inside = Affine(SvgWork->:w, int64:outer, int64:inner) never fails {
+    Affine:m = IDENTITY;
+    int64:i = outer + 1i64;
+    while (i <= inner) decreases (inner - i) {
+        TreeNode:n = w.tree[i];
+        if (n.last > inner) {
+            m = raw compose(m, n.map);
+            i = i + 1i64;
+        } else { i = n.last; }
+    }
+    pass m;
+};
+
+// The map for what is in a clipPath, mask or marker, for units that may be parts of the box of a node.
+#[derive(Copy)]
+struct:Placed = { bool:ok; Affine:map; };
+
+func:content_map<H: SvgHooks> = Placed(SvgWork->:w, SvgLowering->:l, H->:hooks, int64:node, Affine:m, int64:element, int64:attribute_name, bool:boxed) never fails {
+    if (!(raw in_box_units(w, raw attribute_of(@w.xml, element, attribute_name), boxed))) { pass Placed{ ok: true, map: m }; }
+    Box:own = raw box_of_node(w, l, hooks, node);
+    Affine:b = raw box_map(own);
+    pass Placed{ ok: raw drawable(b), map: raw compose(m, b) };
+};
+
+// Clips to the clipPath of a node. The entry `o` gets what has to be undone. False when nothing shows through it.
+func:open_clip<H: SvgHooks> = bool(SvgWork->:w, SvgLowering->:l, H->:hooks, Open->:o, int64:element) never fails {
+    if (element == BAD_REFERENCE) { pass true; }
+    // A clip that is a part of itself is none
+    if (raw is_referred(l, element)) { pass true; }
+    TreeNode:n = w.tree[o.node];
+    int64:node = raw tree_of(w, l, element, n.view_w, n.view_h, -1i64);
+    if (w.status.code != SvgError.None) { pass false; }
+    TreeNode:t = w.tree[node];
+    Affine:own = raw map_of(w, element, t.style, ATTR_TRANSFORM, n.view_w, n.view_h);
+    // Its own transform is in the units of the element, also when those of its content are parts of a box
+    Placed:p = raw content_map(w, l, hooks, o.node, raw compose(o.map, own), element, ATTR_CLIP_PATH_UNITS, false);
+    if ((!p.ok) || (!(raw drawable(p.map)))) { pass false; }
+    ClipForm:form = raw clip_form(w, l, hooks, node);
+    if (form == ClipForm.Nothing) { pass false; }
+    if (form == ClipForm.Complex) {
+        o.clip = element;
+        pass true;
+    }
+    int64:i = node + 1i64;
+    drop begin_outline(@l.out);
+    bool:even_odd = false;
+    int64:shapes = 0i64;
+    while (i < t.last) decreases (t.last - i) {
+        TreeNode:c = w.tree[i];
+        Style:s = w.styles[c.style];
+        if (((c.kind == TreeKind.Shape) || (c.kind == TreeKind.Text)) && (!s.unseen)) {
+            even_odd = s.clip_even_odd;
+            Affine:m = raw compose(p.map, raw map_inside(w, node, i));
+            if (c.kind == TreeKind.Shape) {
+                drop load_shape(w, l, i, m);
+                if ((t.last == i + 1i64) && (shapes == 0i64) && (raw is_upright_box(@l.curves, m))) {
+                    drop clip_to_box(l, Box{ x0: l.curves[0i64].x, y0: l.curves[0i64].y, x1: l.curves[2i64].x, y1: l.curves[2i64].y }, m);
+                    o.clips = o.clips + 1i64;
+                    pass true;
+                }
+                drop add_path(@l.out, @l.curves, 0i64, l.curves.count, m, false);
+            } else {
+                if (!(raw lay_out_text(w, @l.text, hooks, c.element, c.style, c.view_w, c.view_h, raw most_commands(w, l)))) { l.out.full = true; }
+                drop add_path(@l.out, @l.text.outline, 0i64, l.text.outline.count, m, false);
+            }
+            shapes = shapes + 1i64;
+        }
+        i = i + 1i64;
+    }
+    SvgDrawNode:k = PLAIN_NODE;
+    k.kind = SvgNodeKind.ClipPath;
+    k.even_odd = even_odd;
+    if (!(raw put_outline_node(@l.out, k))) { pass false; }
+    o.clips = o.clips + 1i64;
+    pass true;
+};
+
+// Whether an outline is a rectangle that stays one.
+func:is_upright_box = bool(List<PathCmd>->:p, Affine:m) never fails {
+    if ((p.count != 5i64) || (!(((m.b == 0i64) && (m.c == 0i64)) || ((m.a == 0i64) && (m.d == 0i64))))) { pass false; }
+    PathCmd:a = (<-p)[0i64];
+    PathCmd:b = (<-p)[1i64];
+    PathCmd:c = (<-p)[2i64];
+    PathCmd:d = (<-p)[3i64];
+    if ((b.verb != PathVerb.Line) || (c.verb != PathVerb.Line) || (d.verb != PathVerb.Line) || ((<-p)[4i64].verb != PathVerb.Close)) { pass false; }
+    pass ((a.y == b.y) && (b.x == c.x) && (c.y == d.y) && (d.x == a.x)) || ((a.x == b.x) && (b.y == c.y) && (c.x == d.x) && (d.y == a.y));
+};
+
+// --- Going through the tree
+
+// The place of a node, which may be asked for by what refers to it.
+func:set_place = NIL(SvgLowering->:l, int64:node, Affine:m) never fails {
+    while (l.places.count <= node) decreases (node - l.places.count + 1i64) { drop list_push(@l.places, IDENTITY); }
+    l.places[node] = m;
+    pass NIL;
+};
+
+// Whether an element paints exactly one thing, so that its opacity can go into that paint.
+func:paints_one = bool(SvgWork->:w, TreeNode:n, Style:s) never fails {
+    if (n.kind != TreeKind.Shape) { pass false; }
+    if ((s.marker_start >= 0i64) || (s.marker_mid >= 0i64) || (s.marker_end >= 0i64)) { pass false; }
+    pass ((s.fill.kind == PaintKind.None) || (s.stroke.kind == PaintKind.None));
+};
+
+func:is_reference_root = bool(int64:tag) pure never fails { pass ((tag == TAG_CLIP_PATH) || (tag == TAG_MASK) || (tag == TAG_MARKER) || (tag == TAG_PATTERN)); };
+
+// Begins with a node of the tree inside of the entry `f`: what clips and layers it needs, and an entry for it.
+func:enter<H: SvgHooks> = NIL(SvgWork->:w, SvgLowering->:l, H->:hooks, int64:node, Open:f) never fails {
+    TreeNode:n = w.tree[node];
+    Affine:m = raw compose(f.map, n.map);
+    drop set_place(l, node, m);
+    if (!(raw drawable(m))) { pass NIL; }
+    Open:o = NOTHING_OPEN;
+    o.at = node + 1i64;
+    o.stop = n.last;
+    o.map = m;
+    o.node = node;
+    o.solid = f.solid;
+    o.id = f.id;
+    o.id_fixed = f.id_fixed;
+    Style:s = w.styles[n.style];
+    int64:tag = w.xml.nodes[n.element].tag;
+    if (n.plain) {
+        drop push_open(w, l, o);
+        pass NIL;
+    }
+    if (l.keep_ids && (!f.id_fixed)) {
+        if ((raw attribute_of(@w.xml, n.element, ATTR_ID)) >= 0i64) {
+            o.id = n.element;
+            o.id_fixed = (tag == TAG_USE);
+        }
+    }
+    bool:detached = raw is_reference_root(tag);
+    if ((s.opacity == 0i64) && (!o.solid) && (!detached)) { pass NIL; }
+    if ((n.kind != TreeKind.Group) && s.unseen) { pass NIL; }
+    if (s.clip_path != NO_REFERENCE) {
+        if (!(raw open_clip(w, l, hooks, @o, s.clip_path))) {
+            drop undo_clips(l, o.clips);
+            pass NIL;
+        }
+    }
+    if (n.clipped) {
+        drop clip_to_box(l, n.clip, m);
+        o.clips = o.clips + 1i64;
+    }
+    if (!o.solid) {
+        if (s.mask >= 0i64) { if (!(raw is_referred(l, s.mask))) { o.mask = s.mask; } }
+        bool:faint = ((s.opacity < Q16) && (!detached));
+        bool:apart = (((s.blend != 0i64) || s.isolate) && (!detached));
+        o.folded = (faint && (!apart) && (o.mask < 0i64) && (o.clip < 0i64) && (raw paints_one(w, n, s)));
+        faint = (faint && (!o.folded));
+        if (faint || apart || (o.mask >= 0i64) || (o.clip >= 0i64)) {
+            SvgDrawNode:k = PLAIN_NODE;
+            k.kind = SvgNodeKind.Layer;
+            k.alpha = is (faint) : s.opacity : Q16;
+            k.paint = is (detached) : 0i64 : s.blend;
+            discard(raw put_layer(@l.out, k));
+            o.layer = true;
+        }
+    }
+    else if (o.clip >= 0i64) {
+        SvgDrawNode:k = PLAIN_NODE;
+        k.kind = SvgNodeKind.Layer;
+        discard(raw put_layer(@l.out, k));
+        o.layer = true;
+    }
+    if (n.kind == TreeKind.Shape) { o.steps = is (o.solid) : 1i64 : s.paint_order; }
+    if (n.kind == TreeKind.Text) { drop open_text(w, l, hooks, @o, n); }
+    if (n.kind == TreeKind.Image) {
+        o.at = o.stop;
+        drop push_open(w, l, o);
+        if (!o.solid) { drop enter_picture(w, l, hooks, n, o); }
+        pass NIL;
+    }
+    drop push_open(w, l, o);
+    pass NIL;
+};
+
+func:undo_clips = NIL(SvgLowering->:l, int64:n) never fails {
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { drop put_simple_node(@l.out, SvgNodeKind.PopClip); i = i + 1i64; }
+    pass NIL;
+};
+
+func:open_text<H: SvgHooks> = NIL(SvgWork->:w, SvgLowering->:l, H->:hooks, Open->:o, TreeNode:n) never fails {
+    if (!(raw lay_out_text(w, @l.text, hooks, n.element, n.style, n.view_w, n.view_h, raw most_commands(w, l)))) { l.out.full = true; }
+    l.out.commands = l.out.commands - l.text.marks.count;
+    // Behind those of a text that this one is inside of, by way of a marker or mask
+    int64:base = l.texts.count;
+    o.run_from = l.runs.count;
+    o.runs = l.runs.count;
+    int64:i = 0i64;
+    while (i < l.text.outline.count) decreases (l.text.outline.count - i) { drop list_push(@l.texts, l.text.outline[i]); i = i + 1i64; }
+    i = 0i64;
+    while (i < l.text.runs.count) decreases (l.text.runs.count - i) {
+        PlacedRun:r = l.text.runs[i];
+        drop list_push(@l.runs, PlacedRun{ style: r.style, from: r.from + base, to: r.to + base });
+        i = i + 1i64;
+    }
+    o.run_stop = l.runs.count;
+    pass NIL;
+};
+
+// The next thing that a shape or a run of text paints: a fill, a stroke, or its markers.
+func:paint_step<H: SvgHooks> = NIL(SvgWork->:w, SvgLowering->:l, H->:hooks, int64:entry) never fails {
+    Open:o = l.open[entry];
+    int64:digits = o.steps;
+    int64:step = is (digits >= 100i64) : digits / 100i64 : (is (digits >= 10i64) : digits / 10i64 : digits);
+    l.open[entry].steps = is (digits >= 100i64) : digits % 100i64 : (is (digits >= 10i64) : digits % 10i64 : 0i64);
+    bool:text = (o.run_stop > o.run_from);
+    PlacedRun:r = PlacedRun{ style: w.tree[o.node].style, from: 0i64, to: 0i64 };
+    if (text) { r = l.runs[o.runs - 1i64]; }
+    Style:s = w.styles[r.style];
+    if (step == 3i64) {
+        if (text || ((s.marker_start < 0i64) && (s.marker_mid < 0i64) && (s.marker_end < 0i64))) { pass NIL; }
+        drop load_shape(w, l, o.node, o.map);
+        l.open[entry].vertex_from = l.vertices.count;
+        drop vertices_of(@l.parsed, l.shape_from, l.shape_to, @l.vertices, l.vertices.count + (raw min64(raw max64(l.out.commands, 0i64), raw room_for(w, l, 32i64))));
+        l.open[entry].vertex_stop = l.vertices.count;
+        pass NIL;
+    }
+    PaintRef:p = is (step == 1i64) : raw fill_paint(w, l, hooks, o, s) : raw stroke_paint(w, l, hooks, o, s);
+    if (!p.some) { pass NIL; }
+    if (text) {
+        if (step == 1i64) { drop fill_outline(w, l, hooks, o, s, p, @l.texts, r.from, r.to); } else { drop stroke_outline(w, l, hooks, o, s, p, @l.texts, r.from, r.to); }
+        pass NIL;
+    }
+    drop load_shape(w, l, o.node, o.map);
+    if (step == 1i64) { drop fill_outline(w, l, hooks, o, s, p, @l.curves, 0i64, l.curves.count); } else { drop stroke_outline(w, l, hooks, o, s, p, @l.curves, 0i64, l.curves.count); }
+    pass NIL;
+};
+
+// --- Patterns
+
+// A box of asset space in the units that m maps to those of the root.
+func:box_back = Box(AssetSpace:s, Affine:m, Box:b) never fails {
+    Affine:back = raw inverse(m);
+    Box:r = EMPTY_BOX;
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) {
+        int64:x = is ((i == 0i64) || (i == 3i64)) : b.x0 : b.x1;
+        int64:y = is (i < 2i64) : b.y0 : b.y1;
+        // From whole numbers of asset space to 24 fractional bits
+        int64:up = 24i64 - s.shift;
+        int64:rx = s.x + (is (up >= 0i64) : raw narrowed((x => int128) << (up => int128)) : x >> (0i64 - up));
+        int64:ry = s.y + (is (up >= 0i64) : raw narrowed((y => int128) << (up => int128)) : y >> (0i64 - up));
+        Point:p = raw apply(back, raw clamp64(rx, -4i64 * LOCAL_MOST, 4i64 * LOCAL_MOST), raw clamp64(ry, -4i64 * LOCAL_MOST, 4i64 * LOCAL_MOST));
+        r = raw with_point(r, raw clamp64(p.x, -LOCAL_MOST, LOCAL_MOST), raw clamp64(p.y, -LOCAL_MOST, LOCAL_MOST));
+        i = i + 1i64;
+    }
+    pass r;
+};
+
+// How many commands one tile has if it consists only of outlines with plain colours, or -1 for anything else.
+#[derive(Copy)]
+struct:PlainTile = { int64:commands; int64:paints; };
+
+func:plain_tile = PlainTile(SvgWork->:w, SvgLowering->:l, int64:node) never fails {
+    PlainTile:none = PlainTile{ commands: -1i64, paints: 0i64 };
+    PlainTile:t = PlainTile{ commands: 0i64, paints: 0i64 };
+    TreeNode:top = w.tree[node];
+    int64:i = node;
+    while (i < top.last) decreases (top.last - i) {
+        TreeNode:n = w.tree[i];
+        Style:s = w.styles[n.style];
+        if (i > node) { if ((s.opacity != Q16) || (s.blend != 0i64) || s.isolate || (s.clip_path != NO_REFERENCE) || (s.mask >= 0i64) || n.clipped) { pass none; } }
+        if ((n.kind == TreeKind.Text) || (n.kind == TreeKind.Image)) { pass none; }
+        if ((n.kind == TreeKind.Shape) && (!s.unseen)) {
+            if ((s.marker_start >= 0i64) || (s.marker_mid >= 0i64) || (s.marker_end >= 0i64)) { pass none; }
+            if (!(((s.fill.kind == PaintKind.None) || (s.fill.kind == PaintKind.Slot)) && ((s.stroke.kind == PaintKind.None) || (s.stroke.kind == PaintKind.Slot)))) { pass none; }
+            if ((s.stroke.kind == PaintKind.Slot) && s.non_scaling) { pass none; }
+            drop load_shape(w, l, i, l.places[0i64]);
+            if (s.fill.kind == PaintKind.Slot) {
+                t.commands = t.commands + l.curves.count;
+                t.paints = t.paints + 1i64;
+            }
+            if (s.stroke.kind == PaintKind.Slot) {
+                t.commands = t.commands + (4i64 * l.curves.count);
+                t.paints = t.paints + 1i64;
+            }
+        }
+        i = i + 1i64;
+    }
+    pass t;
+};
+
+func:tile_map = Affine(PatternTiles:t, TileRange:r, int64:index) pure never fails {
+    int64:columns = raw max64(r.columns, 1i64);
+    pass (raw compose(t.map, raw shifted((r.i0 + (index % columns)) * (t.tile.x1 - t.tile.x0), (r.j0 + (index / columns)) * (t.tile.y1 - t.tile.y0))));
+};
+
+// Paints the outline that was put into the asset last with a pattern: it becomes a clip, and the tiles behind it are drawn. When each has only plain outlines, those of all
+// tiles become one, so that nothing shines through where tiles meet.
+func:begin_pattern<H: SvgHooks> = NIL(SvgWork->:w, SvgLowering->:l, H->:hooks, Open:o, PaintRef:p, bool:even_odd) never fails {
+    if (l.out.outlines.count == l.out.from) { pass NIL; }
+    TreeNode:about = w.tree[p.about];
+    Affine:m = l.places[p.about];
+    Box:clip_bounds = l.out.bounds;
+    int64:outline = l.out.from;
+    Box:box = raw box_of_node(w, l, hooks, p.about);
+    PatternTiles:t = raw read_pattern(w, p.pattern, m, box, about.view_w, about.view_h);
+    TileRange:r = TileRange{ i0: 0i64, j0: 0i64, columns: 0i64, rows: 0i64 };
+    int64:count = 0i64;
+    int64:node = 0i64;
+    PlainTile:plain = PlainTile{ commands: -1i64, paints: 0i64 };
+    if (t.ok) {
+        r = raw tiles_around(t, raw box_back(l.out.space, t.map, clip_bounds));
+        count = is ((r.columns < 65536i64) && (r.rows < 65536i64)) : r.columns * r.rows : 4294967296i64;
+        node = raw tree_of(w, l, t.source, t.view_w, t.view_h, -1i64);
+        if (w.status.code != SvgError.None) { pass NIL; }
+        plain = raw plain_tile(w, l, node);
+        // More tiles than a part of the budget pays for are not drawn, but that is no error
+        int64:cost = is (plain.commands >= 0i64) : plain.commands + 1i64 : 8i64 * (w.tree[node].last - node);
+        int64:elements = is (plain.commands >= 0i64) : 0i64 : count * (w.tree[node].last - node);
+        if ((count > (raw max64(l.out.commands, 0i64)) / (4i64 * raw max64(cost, 1i64))) || (elements > (w.budget.max_expanded_nodes - w.tree.count - l.shown) / 4i64)) {
+            w.features = w.features | SVG_HAS_PATTERN;
+            t.ok = false;
+        }
+    }
+    l.out.from = outline;
+    l.out.bounds = clip_bounds;
+    if (!t.ok) {
+        // What stands in for it, if anything does
+        if (p.index >= 0i64) { discard(raw put_outline_node(@l.out, raw with_id(w, l, raw painted_node(SvgNodeKind.Path, raw plain_paint(SvgPaintKind.Slot, p.index, p.alpha), even_odd), o.id))); }
+        pass NIL;
+    }
+    if (count == 0i64) { pass NIL; }
+    SvgDrawNode:c = PLAIN_NODE;
+    c.kind = SvgNodeKind.ClipPath;
+    c.even_odd = even_odd;
+    if (!(raw put_outline_node(@l.out, c))) { pass NIL; }
+    Open:e = NOTHING_OPEN;
+    e.clips = 1i64;
+    e.node = node;
+    e.id = o.id;
+    e.id_fixed = true;
+    if ((p.alpha < Q16) && (plain.paints != 1i64)) {
+        SvgDrawNode:k = PLAIN_NODE;
+        k.kind = SvgNodeKind.Layer;
+        k.alpha = p.alpha;
+        discard(raw put_layer(@l.out, k));
+        e.layer = true;
+    }
+    if (plain.commands >= 0i64) { drop put_plain_tiles(w, l, e, t, r, count, is (e.layer) : Q16 : p.alpha); }
+    else {
+        e.pattern = l.patterns.count;
+        e.tile_stop = count;
+        e.refers = t.source;
+        drop list_push(@l.patterns, Tiling{ tiles: t, range_of: r, node: node });
+    }
+    drop push_open(w, l, e);
+    pass NIL;
+};
+
+// Every outline of the tile, once for all tiles.
+func:put_plain_tiles = NIL(SvgWork->:w, SvgLowering->:l, Open:e, PatternTiles:t, TileRange:r, int64:count, int64:alpha) never fails {
+    int64:last = w.tree[e.node].last;
+    int64:i = e.node + 1i64;
+    while ((i < last) && (!l.out.full)) decreases (last - i) {
+        TreeNode:n = w.tree[i];
+        Style:s = w.styles[n.style];
+        if ((n.kind == TreeKind.Shape) && (!s.unseen)) {
+            Affine:inner = raw compose(t.content, raw map_inside(w, e.node, i));
+            Affine:here = raw compose(t.map, inner);
+            if (raw drawable(here)) {
+                int64:order = s.paint_order;
+                while (order > 0i64) decreases order {
+                    int64:step = is (order >= 100i64) : order / 100i64 : (is (order >= 10i64) : order / 10i64 : order);
+                    order = is (order >= 100i64) : order % 100i64 : (is (order >= 10i64) : order % 10i64 : 0i64);
+                    Paint:paint = is (step == 1i64) : s.fill : (is (step == 2i64) : s.stroke : NO_PAINT);
+                    if (paint.kind == PaintKind.Slot) {
+                        PaintRef:p = raw slot_paint(w, raw with_current_color(@w.paints, paint.slot, s.color), raw times_alpha(alpha, is (step == 1i64) : s.fill_opacity : s.stroke_opacity));
+                        if (p.some) {
+                            drop load_shape(w, l, i, here);
+                            int64:used = 0i64;
+                            if (step == 2i64) { used = (raw make_stroke(w, l, i, here, s, @l.curves, 0i64, l.curves.count)).used; }
+                            drop begin_outline(@l.out);
+                            int64:k = 0i64;
+                            while ((k < count) && (!l.out.full)) decreases (count - k) {
+                                Affine:place = raw tile_map(t, r, k);
+                                if (!t.shows_all) { drop set_window(@l.out, place, t.tile); }
+                                Affine:all = raw compose(place, inner);
+                                if (step == 1i64) { drop add_path(@l.out, @l.curves, 0i64, l.curves.count, all, false); }
+                                else { drop add_numbers(@l.out, @l.border, 0i64, used, all); }
+                                k = k + 1i64;
+                            }
+                            drop clear_window(@l.out);
+                            discard(raw put_outline_node(@l.out, raw with_id(w, l, raw painted_node(SvgNodeKind.Path, p, (step == 1i64) && s.fill_even_odd), e.id)));
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:enter_tile = NIL(SvgWork->:w, SvgLowering->:l, int64:entry) never fails {
+    Open:o = l.open[entry];
+    l.open[entry].tile = o.tile + 1i64;
+    Tiling:p = l.patterns[o.pattern];
+    if (o.tile > 0i64) {
+        drop show_again(w, l, p.node);
+        if (w.status.code != SvgError.None) { pass NIL; }
+    }
+    Affine:place = raw tile_map(p.tiles, p.range_of, o.tile);
+    Affine:all = raw compose(place, p.tiles.content);
+    if (!(raw drawable(all))) { pass NIL; }
+    Open:c = NOTHING_OPEN;
+    c.at = p.node;
+    c.stop = w.tree[p.node].last;
+    c.map = all;
+    c.node = p.node;
+    c.id = o.id;
+    c.id_fixed = true;
+    if (!p.tiles.shows_all) {
+        drop clip_to_box(l, p.tiles.tile, place);
+        c.clips = 1i64;
+    }
+    drop push_open(w, l, c);
+    pass NIL;
+};
+
+// The marker at the next vertex, if there is one. Each vertex is looked at twice, because one can be the first and the last.
+func:enter_marker = NIL(SvgWork->:w, SvgLowering->:l, int64:entry) never fails {
+    Open:o = l.open[entry];
+    int64:i = o.vertex_from + (o.vertices >> 1i64);
+    bool:again = ((o.vertices & 1i64) == 1i64);
+    l.open[entry].vertices = o.vertices + 1i64;
+    TreeNode:n = w.tree[o.node];
+    Style:s = w.styles[n.style];
+    bool:start = ((!again) && (i == o.vertex_from));
+    bool:last = (i + 1i64 == o.vertex_stop);
+    int64:marker = NO_REFERENCE;
+    if (start) { marker = s.marker_start; }
+    else if (again && last) { marker = s.marker_end; }
+    else if ((!again) && (!last)) { marker = s.marker_mid; }
+    if (marker < 0i64) { pass NIL; }
+    if (raw is_referred(l, marker)) { pass NIL; }
+    Vertex:v = l.vertices[i];
+    int64:own = raw style_in_document(w, marker);
+    int64:width = raw length_attribute(w, marker, ATTR_MARKER_WIDTH, own, n.view_w, 3i64 * LOCAL_ONE);
+    int64:height = raw length_attribute(w, marker, ATTR_MARKER_HEIGHT, own, n.view_h, 3i64 * LOCAL_ONE);
+    if ((width <= 0i64) || (height <= 0i64)) { pass NIL; }
+    Affine:m = raw compose(raw shifted(v.x, v.y), raw marker_turn(w, marker, v.way, start));
+    int64:units = raw attribute_of(@w.xml, marker, ATTR_MARKER_UNITS);
+    bool:in_strokes = true;
+    if (units >= 0i64) { in_strokes = (!(raw text_is(w.text.bytes[0i64...w.text.used], w.xml.attrs[units].from, w.xml.attrs[units].to, "userSpaceOnUse"))); }
+    if (in_strokes) {
+        int64:stroke = raw mul_div_round(raw length_in(s.stroke_width, s.font_size, raw view_diagonal(n.view_w, n.view_h)), AFFINE_ONE, LOCAL_ONE);
+        m = raw compose(m, Affine{ a: stroke, b: 0i64, c: 0i64, d: stroke, e: 0i64, f: 0i64 });
+    }
+    // The reference point, which is in the units of what is in the marker, goes to the vertex
+    ViewBox:box = raw view_box_of(w, marker);
+    int64:view_w = is (box.ok) : box.w : width;
+    int64:view_h = is (box.ok) : box.h : height;
+    Affine:inner = is (box.ok) : raw view_box_map(box, raw aspect_of_element(w, marker), width, height) : IDENTITY;
+    if (!(raw drawable(inner))) { pass NIL; }
+    Point:r = raw apply(inner, raw length_attribute(w, marker, ATTR_REF_X, own, is (box.ok) : box.w : n.view_w, 0i64),
+                        raw length_attribute(w, marker, ATTR_REF_Y, own, is (box.ok) : box.h : n.view_h, 0i64));
+    m = raw compose(o.map, raw compose(m, raw shifted(0i64 - r.x, 0i64 - r.y)));
+    Affine:all = raw compose(m, inner);
+    if (!(raw drawable(all))) { pass NIL; }
+    int64:node = raw tree_of(w, l, marker, view_w, view_h, o.node);
+    if (w.status.code != SvgError.None) { pass NIL; }
+    Open:k = NOTHING_OPEN;
+    k.at = node;
+    k.stop = w.tree[node].last;
+    k.map = all;
+    k.node = node;
+    k.refers = marker;
+    k.solid = o.solid;
+    k.id = o.id;
+    k.id_fixed = true;
+    Style:t = w.styles[own];
+    if (!(t.overflow_set && t.overflow_visible)) {
+        drop clip_to_box(l, Box{ x0: 0i64, y0: 0i64, x1: width, y1: height }, m);
+        k.clips = 1i64;
+    }
+    // Also one that shows nothing counts
+    l.out.commands = l.out.commands - 1i64;
+    if (l.out.commands < 0i64) { l.out.full = true; }
+    drop push_open(w, l, k);
+    pass NIL;
+};
+
+func:marker_turn = Affine(SvgWork->:w, int64:marker, Point:way, bool:start) never fails {
+    int64:a = raw attribute_of(@w.xml, marker, ATTR_ORIENT);
+    if (a < 0i64) { pass IDENTITY; }
+    int64:used = w.text.used;
+    Span:q = raw trimmed(w.text.bytes[0i64...used], w.xml.attrs[a].from, w.xml.attrs[a].to);
+    bool:back = raw text_is(w.text.bytes[0i64...used], q.from, q.to, "auto-start-reverse");
+    if (back || (raw text_is(w.text.bytes[0i64...used], q.from, q.to, "auto"))) {
+        if ((way.x == 0i64) && (way.y == 0i64)) { pass IDENTITY; }
+        int64:sign = is (back && start) : -64i64 : 64i64;           // from 30 fractional bits to 36
+        pass Affine{ a: way.x * sign, b: way.y * sign, c: way.y * (0i64 - sign), d: way.x * sign, e: 0i64, f: 0i64 };
+    }
+    pass (raw rotation(raw angle_of(w.text.bytes[0i64...used], q)));
+};
+
+// An angle in degrees, or with a unit of CSS, as a part of a turn.
+func:angle_of = int64(fixed uint8[]:b, Span:s) never fails {
+    Decimal:d = raw parse_decimal_fixed(b, s.from, s.to, 32i64);
+    if ((!d.ok) || d.big) { pass 0i64; }
+    Span:u = Span{ from: d.next, to: s.to };
+    int64:v = d.value;
+    if (raw is_word(b, u, "rad")) { v = raw mul_div_round(v, 246083499208i64, Q32); }
+    else if (raw is_word(b, u, "grad")) { v = raw mul_div_round(v, 9i64, 10i64); }
+    else if (raw is_word(b, u, "turn")) { v = raw mul_div_round(v, 360i64, 1i64); }
+    else if ((u.from < u.to) && (!(raw is_word(b, u, "deg")))) { pass 0i64; }
+    pass (raw turns_of_degrees(v));
+};
+
+// Shows the mask of the entry `entry`, whose content is drawn.
+func:enter_mask<H: SvgHooks> = NIL(SvgWork->:w, SvgLowering->:l, H->:hooks, int64:entry) never fails {
+    Open:o = l.open[entry];
+    int64:mask = o.mask;
+    l.open[entry].mask = -1i64;
+    TreeNode:n = w.tree[o.node];
+    int64:own = raw style_in_document(w, mask);
+    int64:node = raw tree_of(w, l, mask, n.view_w, n.view_h, -1i64);
+    if (w.status.code != SvgError.None) { pass NIL; }
+    // Its region, in the units of the element or as parts of its box
+    bool:boxed = raw in_box_units(w, raw attribute_of(@w.xml, mask, ATTR_MASK_UNITS), true);
+    int64:whole_w = is (boxed) : LOCAL_ONE : n.view_w;
+    int64:whole_h = is (boxed) : LOCAL_ONE : n.view_h;
+    int64:x = raw length_attribute(w, mask, ATTR_X, own, whole_w, raw mul_div_round(whole_w, -1i64, 10i64));
+    int64:y = raw length_attribute(w, mask, ATTR_Y, own, whole_h, raw mul_div_round(whole_h, -1i64, 10i64));
+    int64:width = raw length_attribute(w, mask, ATTR_WIDTH, own, whole_w, raw mul_div_round(whole_w, 6i64, 5i64));
+    int64:height = raw length_attribute(w, mask, ATTR_HEIGHT, own, whole_h, raw mul_div_round(whole_h, 6i64, 5i64));
+    Placed:region = raw content_map(w, l, hooks, o.node, o.map, mask, ATTR_MASK_UNITS, true);
+    Placed:content = raw content_map(w, l, hooks, o.node, o.map, mask, ATTR_MASK_CONTENT_UNITS, false);
+    bool:shows = (region.ok && content.ok && (width > 0i64) && (height > 0i64));
+    SvgDrawNode:k = PLAIN_NODE;
+    k.kind = SvgNodeKind.Mask;
+    k.luminance = (!w.styles[own].mask_alpha);
+    k.linear = (k.luminance && w.styles[own].linear_rgb);
+    Affine:m = region.map;
+    bool:upright = (((m.b == 0i64) && (m.c == 0i64)) || ((m.a == 0i64) && (m.d == 0i64)));
+    if (shows) {
+        // The box of the region, which is all of it unless it is turned
+        AssetSpace:sp = l.out.space;
+        Box:r = raw asset_box(sp, m, Box{ x0: x, y0: y, x1: x + width, y1: y + height });
+        k.bounds = Box{ x0: raw clamp64(r.x0, sp.guard.x0, sp.guard.x1), y0: raw clamp64(r.y0, sp.guard.y0, sp.guard.y1), x1: raw clamp64(r.x1, sp.guard.x0, sp.guard.x1),
+                        y1: raw clamp64(r.y1, sp.guard.y0, sp.guard.y1) };
+    }
+    discard(raw put_layer(@l.out, k));
+    Open:c = NOTHING_OPEN;
+    c.at = node;
+    c.stop = is (shows) : w.tree[node].last : node;
+    c.map = content.map;
+    c.node = node;
+    c.refers = mask;
+    c.masked = true;
+    if (shows && (!upright)) {
+        drop clip_to_box(l, Box{ x0: x, y0: y, x1: x + width, y1: y + height }, m);
+        c.clips = 1i64;
+    }
+    drop push_open(w, l, c);
+    pass NIL;
+};
+
+func:asset_box = Box(AssetSpace:s, Affine:m, Box:b) pure never fails {
+    Point:p = raw to_asset(s, m, b.x0, b.y0);
+    Point:q = raw to_asset(s, m, b.x1, b.y0);
+    Point:r = raw to_asset(s, m, b.x1, b.y1);
+    Point:t = raw to_asset(s, m, b.x0, b.y1);
+    pass (raw with_point(raw with_point(raw with_point(raw with_point(EMPTY_BOX, p.x, p.y), q.x, q.y), r.x, r.y), t.x, t.y));
+};
+
+// A clipPath that is no single outline: a mask in which everything that it has is black.
+func:enter_clip_mask<H: SvgHooks> = NIL(SvgWork->:w, SvgLowering->:l, H->:hooks, int64:entry) never fails {
+    Open:o = l.open[entry];
+    int64:clip = o.clip;
+    l.open[entry].clip = -1i64;
+    TreeNode:n = w.tree[o.node];
+    int64:node = raw tree_of(w, l, clip, n.view_w, n.view_h, -1i64);
+    if (w.status.code != SvgError.None) { pass NIL; }
+    Affine:own = raw map_of(w, clip, w.tree[node].style, ATTR_TRANSFORM, n.view_w, n.view_h);
+    Placed:p = raw content_map(w, l, hooks, o.node, raw compose(o.map, own), clip, ATTR_CLIP_PATH_UNITS, false);
+    SvgDrawNode:k = PLAIN_NODE;
+    k.kind = SvgNodeKind.Mask;
+    k.bounds = l.out.space.guard;
+    discard(raw put_layer(@l.out, k));
+    Open:c = NOTHING_OPEN;
+    c.at = node;
+    c.stop = w.tree[node].last;
+    c.map = p.map;
+    c.node = node;
+    c.refers = clip;
+    c.masked = true;
+    c.solid = true;
+    drop push_open(w, l, c);
+    pass NIL;
+};
+
+// Goes on with the innermost entry: paints the next thing, or enters the next node, or ends it.
+func:advance<H: SvgHooks> = NIL(SvgWork->:w, SvgLowering->:l, H->:hooks) never fails {
+    int64:entry = l.open_count - 1i64;
+    Open:o = l.open[entry];
+    if (o.vertices < 2i64 * (o.vertex_stop - o.vertex_from)) {
+        drop enter_marker(w, l, entry);
+        pass NIL;
+    }
+    if (o.steps > 0i64) {
+        drop paint_step(w, l, hooks, entry);
+        pass NIL;
+    }
+    if (o.runs < o.run_stop) {
+        // The next run, whose place is then runs - 1
+        Style:s = w.styles[l.runs[o.runs].style];
+        l.open[entry].runs = o.runs + 1i64;
+        l.open[entry].steps = is (s.unseen) : 0i64 : (is (o.solid) : 1i64 : s.paint_order);
+        pass NIL;
+    }
+    if (o.tile < o.tile_stop) {
+        drop enter_tile(w, l, entry);
+        pass NIL;
+    }
+    if (o.at < o.stop) {
+        l.open[entry].at = w.tree[o.at].last;
+        drop enter(w, l, hooks, o.at, o);
+        pass NIL;
+    }
+    // What was said of the shapes in it is no longer needed
+    if (o.vertex_stop > o.vertex_from) {
+        while (l.vertices.count > o.vertex_from) decreases (l.vertices.count - o.vertex_from) { discard(raw list_pop(@l.vertices)); }
+        l.open[entry].vertex_stop = o.vertex_from;
+        l.open[entry].vertices = 0i64;
+    }
+    if (o.run_stop > o.run_from) {
+        int64:base = l.runs[o.run_from].from;
+        while (l.runs.count > o.run_from) decreases (l.runs.count - o.run_from) { discard(raw list_pop(@l.runs)); }
+        while (l.texts.count > base) decreases (l.texts.count - base) { discard(raw list_pop(@l.texts)); }
+        l.open[entry].run_stop = o.run_from;
+        l.open[entry].runs = o.run_from;
+    }
+    if (o.mask >= 0i64) {
+        drop enter_mask(w, l, hooks, entry);
+        pass NIL;
+    }
+    if (o.clip >= 0i64) {
+        drop enter_clip_mask(w, l, hooks, entry);
+        pass NIL;
+    }
+    if (o.layer) { drop put_simple_node(@l.out, SvgNodeKind.PopLayer); }
+    drop undo_clips(l, o.clips);
+    if (o.masked) { drop put_simple_node(@l.out, SvgNodeKind.EndMask); }
+    l.open_count = l.open_count - 1i64;
+    pass NIL;
+};
+
+// --- Pictures
+
+// What the href of an image element is, as its place in l.pictures. Each is read once.
+func:picture_of<H: SvgHooks> = int64(SvgWork->:w, SvgLowering->:l, H->:hooks, int64:element) never fails {
+    int64:i = 0i64;
+    while (i < l.pictures.count) decreases (l.pictures.count - i) {
+        if (l.pictures[i].element == element) { pass i; }
+        i = i + 1i64;
+    }
+    Picture:p = Picture{ element: element, ok: false, kind: SvgImageKind.Png, w: 0i64, h: 0i64, from: 0i64, len: 0i64, doc: -1i64 };
+    int64:a = raw attribute_of(@w.xml, element, ATTR_HREF);
+    if (a >= 0i64) {
+        int64:used = w.text.used;
+        Span:s = raw trimmed(w.text.bytes[0i64...used], w.xml.attrs[a].from, w.xml.attrs[a].to);
+        DataUri:d = raw parse_data_uri(w.text.bytes[0i64...used], s.from, s.to);
+        l.loaded = raw list_init::<uint8>(64i64);
+        bool:there = false;
+        if (d.kind == DataKind.None) {
+            // A drawing that is used as a picture gets nothing from elsewhere, as in browsers. So none can contain itself
+            if (raw doc_of(w, element) == 0i64) { there = raw hooks.resolve_href(w.text.bytes[s.from...s.to], @l.loaded); }
+            if (!there) { w.features = w.features | SVG_HAS_EXTERNAL; }
+        } else {
+            there = raw decode_data(w.text.bytes[0i64...used], d.from, s.to, d.base64, @l.loaded);
+            if (!there) { w.features = w.features | SVG_HAS_BAD_IMAGE; }
+        }
+        if (there) { p = raw read_picture(w, l, p, d.kind == DataKind.Svg); }
+    }
+    drop list_push(@l.pictures, p);
+    pass l.pictures.count - 1i64;
+};
+
+// What the file in l.loaded is: a drawing, whose document is opened, or a picture, whose bytes go into the asset.
+func:read_picture = Picture(SvgWork->:w, SvgLowering->:l, Picture:none, bool:drawing) never fails {
+    Picture:p = none;
+    int64:n = l.loaded.count;
+    PictureSize:z = raw picture_size(l.loaded[0i64...n]);
+    if (z.ok && (!drawing)) {
+        l.pixels = l.pixels - (z.w * z.h);
+        if (l.pixels < 0i64) {
+            drop exceeded(w, p.element);
+            pass p;
+        }
+        p.ok = true;
+        p.kind = z.kind;
+        p.w = z.w * LOCAL_ONE;
+        p.h = z.h * LOCAL_ONE;
+        p.from = l.out.bytes.count;
+        p.len = n;
+        int64:i = 0i64;
+        while (i < n) decreases (n - i) { drop list_push(@l.out.bytes, l.loaded[i]); i = i + 1i64; }
+        pass p;
+    }
+    // Text, packed or not. All documents together may be as long as one
+    int64:from = w.text.used;
+    SvgBudget:b = w.budget;
+    b.max_input_bytes = b.max_input_bytes - from;
+    SvgStatus:s = raw unwrap_svg_or_svgz_utf8(l.loaded[0i64...n], b, @w.text);
+    if (s.code == SvgError.BudgetExceeded) { drop exceeded(w, p.element); }
+    if (s.code != SvgError.None) {
+        w.features = w.features | SVG_HAS_BAD_IMAGE;
+        pass p;
+    }
+    int64:doc = raw open_document(w, from);
+    if (doc < 0i64) {
+        // An error in it is no error of the document around it, but too much is too much
+        if ((w.status.code == SvgError.MalformedXml) || (w.status.code == SvgError.NotSvg)) { w.status = SVG_FINE; }
+        w.features = w.features | SVG_HAS_BAD_IMAGE;
+        pass p;
+    }
+    RootView:v = raw root_view(w, doc);
+    p.ok = ((v.width > 0i64) && (v.height > 0i64) && (v.box.w > 0i64) && (v.box.h > 0i64));
+    p.w = v.width;
+    p.h = v.height;
+    p.doc = doc;
+    pass p;
+};
+
+// Draws an image element, whose entry is the innermost one.
+func:enter_picture<H: SvgHooks> = NIL(SvgWork->:w, SvgLowering->:l, H->:hooks, TreeNode:n, Open:o) never fails {
+    int64:k = raw picture_of(w, l, hooks, n.element);
+    Picture:p = l.pictures[k];
+    if ((!p.ok) || (w.status.code != SvgError.None)) { pass NIL; }
+    Box:b = raw picture_box(w, n, p.w, p.h);
+    int64:width = b.x1 - b.x0;
+    int64:height = b.y1 - b.y0;
+    if ((width <= 0i64) || (height <= 0i64)) { pass NIL; }
+    Aspect:a = raw aspect_of_element(w, n.element);
+    Affine:to_box = raw compose(o.map, raw shifted(b.x0, b.y0));
+    Affine:m = raw compose(to_box, raw view_box_map(ViewBox{ ok: true, x: 0i64, y: 0i64, w: p.w, h: p.h }, a, width, height));
+    if (!(raw drawable(m))) { pass NIL; }
+    if (p.doc >= 0i64) {
+        int64:root = w.docs[p.doc].root;
+        if (raw is_referred(l, root)) { pass NIL; }
+        int64:first = w.tree.count;
+        if (!(raw resolve_svg_tree_and_expand_use(w, p.doc, Span{ from: 0i64, to: 0i64 }))) { pass NIL; }
+        if (w.status.code != SvgError.None) { pass NIL; }
+        RootView:v = raw root_view(w, p.doc);
+        Open:c = NOTHING_OPEN;
+        c.at = first;
+        c.stop = w.tree[first].last;
+        c.map = raw compose(m, raw view_box_map(v.box, v.aspect, p.w, p.h));
+        c.node = first;
+        c.refers = root;
+        c.id = o.id;
+        c.id_fixed = true;
+        if (!(raw drawable(c.map))) { pass NIL; }
+        drop clip_to_box(l, b, o.map);
+        c.clips = 1i64;
+        drop push_open(w, l, c);
+        pass NIL;
+    }
+    // The corners of its first row and column
+    AssetSpace:s = l.out.space;
+    Point:at = raw to_asset(s, m, 0i64, 0i64);
+    Point:row_end = raw way_to_asset(s, m, p.w, 0i64);
+    Point:column_end = raw way_to_asset(s, m, 0i64, p.h);
+    if (!((raw fits_word(at)) && (raw fits_word(row_end)) && (raw fits_word(column_end)))) { pass NIL; }
+    int64:rendering = raw attribute_of(@w.xml, n.element, ATTR_IMAGE_RENDERING);
+    bool:smooth = true;
+    if (rendering >= 0i64) {
+        Span:v = raw trimmed(w.text.bytes[0i64...w.text.used], w.xml.attrs[rendering].from, w.xml.attrs[rendering].to);
+        smooth = (!((raw is_word(w.text.bytes[0i64...w.text.used], v, "optimizespeed")) || (raw is_word(w.text.bytes[0i64...w.text.used], v, "pixelated"))
+                    || (raw is_word(w.text.bytes[0i64...w.text.used], v, "crisp-edges"))));
+    }
+    SvgDrawNode:d = PLAIN_NODE;
+    d.kind = SvgNodeKind.Image;
+    d.stroke = l.out.images.count / IMAGE_WORDS;
+    d.bounds = raw asset_box(s, m, Box{ x0: 0i64, y0: 0i64, x1: p.w, y1: p.h });
+    d.bounds = Box{ x0: raw clamp64(d.bounds.x0, s.guard.x0, s.guard.x1), y0: raw clamp64(d.bounds.y0, s.guard.y0, s.guard.y1), x1: raw clamp64(d.bounds.x1, s.guard.x0, s.guard.x1),
+                    y1: raw clamp64(d.bounds.y1, s.guard.y0, s.guard.y1) };
+    int64[12]:v = [(p.kind =>! int64) | (is (smooth) : 16i64 : 0i64), p.w >> LOCAL_BITS, p.h >> LOCAL_BITS, p.from, p.len, at.x, at.y, row_end.x, row_end.y, column_end.x, column_end.y, 0i64];
+    int64:i = 0i64;
+    while (i < 12i64) decreases (12i64 - i) { drop put_word(@l.out.images, v[i]); i = i + 1i64; }
+    bool:cut = (a.fit == Fit.Slice);
+    if (cut) { drop clip_to_box(l, b, o.map); }
+    discard(raw put_node(@l.out, raw with_id(w, l, d, o.id)));
+    if (cut) { drop undo_clips(l, 1i64); }
+    pass NIL;
+};
+
+func:fits_word = bool(Point:p) pure never fails { pass (((raw abs64(p.x)) < 2147483648i64) && ((raw abs64(p.y)) < 2147483648i64)); };
+
+// --- The whole
+
+// The slots that are used, and where each goes. A fallback comes before the slot that needs it, and does so afterwards too.
+struct:SlotPlaces = { List<int64>:place; List<int64>:kept; };
+
+func:mark_slot = NIL(SvgWork->:w, SlotPlaces->:p, int64:slot) never fails {
+    int64:i = slot;
+    int64:depth = 0i64;
+    while ((i >= 0i64) && (i < p.place.count) && (depth < 10i64)) decreases (10i64 - depth) {
+        p.place[i] = 0i64;
+        i = is (w.paints.slots[i].kind == SvgSlotKind.ThemeVar) : w.paints.slots[i].fallback : -1i64;
+        depth = depth + 1i64;
+    }
+    pass NIL;
+};
+
+func:used_slots = SlotPlaces(SvgWork->:w, SvgLowering->:l) never fails {
+    SlotPlaces:p = SlotPlaces{ place: raw list_init::<int64>(16i64), kept: raw list_init::<int64>(16i64) };
+    int64:i = 0i64;
+    while (i < w.paints.slots.count) decreases (w.paints.slots.count - i) { drop list_push(@p.place, -1i64); i = i + 1i64; }
+    i = 0i64;
+    while (i < l.out.nodes.count) decreases (l.out.nodes.count - i) {
+        int64:head = l.out.nodes[i] => int64;
+        // Paths and strokes with a slot. Others have none
+        if (((head & 15i64) < 2i64) && ((head & 64i64) == 0i64)) { drop mark_slot(w, @p, l.out.nodes[i + 3i64] => int64); }
+        i = i + NODE_WORDS;
+    }
+    i = 0i64;
+    while (i < l.out.stops.count) decreases (l.out.stops.count - i) { drop mark_slot(w, @p, l.out.stops[i + 1i64] => int64); i = i + STOP_WORDS; }
+    i = 0i64;
+    while (i < p.place.count) decreases (p.place.count - i) {
+        if (p.place[i] == 0i64) {
+            p.place[i] = p.kept.count;
+            drop list_push(@p.kept, i);
+        }
+        i = i + 1i64;
+    }
+    // From here on nodes and stops name the new places
+    i = 0i64;
+    while (i < l.out.nodes.count) decreases (l.out.nodes.count - i) {
+        int64:head = l.out.nodes[i] => int64;
+        if (((head & 15i64) < 2i64) && ((head & 64i64) == 0i64)) { l.out.nodes[i + 3i64] = p.place[l.out.nodes[i + 3i64] => int64] =>! uint32; }
+        i = i + NODE_WORDS;
+    }
+    i = 0i64;
+    while (i < l.out.stops.count) decreases (l.out.stops.count - i) { l.out.stops[i + 1i64] = p.place[l.out.stops[i + 1i64] => int64] =>! uint32; i = i + STOP_WORDS; }
+    pass p;
+};
+
+func:append = NIL(List<uint32>->:to, List<uint32>->:from) never fails {
+    int64:i = 0i64;
+    while (i < from.count) decreases (from.count - i) { drop list_push(to, (<-from)[i]); i = i + 1i64; }
+    pass NIL;
+};
+
+func:set_section = NIL(List<uint32>->:words, Section:s, int64:from, int64:count) never fails {
+    (<-words)[AT_SECTIONS + (2i64 * (s =>! int64))] = from =>! uint32;
+    (<-words)[AT_SECTIONS + (2i64 * (s =>! int64)) + 1i64] = count =>! uint32;
+    pass NIL;
+};
+
+func:set_long = NIL(List<uint32>->:words, int64:at, int64:v) never fails {
+    (<-words)[at] = (v & 4294967295i64) =>! uint32;
+    (<-words)[at + 1i64] = ((v >> 32i64) & 4294967295i64) =>! uint32;
+    pass NIL;
+};
+
+// Puts everything into one row of words.
+func:assemble = List<uint32>(SvgWork->:w, SvgLowering->:l, RootView:v) never fails {
+    SlotPlaces:slots = raw used_slots(w, l);
+    // The variables that they name, in the order in which they come first
+    List<int64>:names = raw list_init::<int64>(4i64);
+    List<uint32>:slot_words = raw list_init::<uint32>(16i64);
+    int64:i = 0i64;
+    while (i < slots.kept.count) decreases (slots.kept.count - i) {
+        SvgPaintSlot:s = w.paints.slots[slots.kept[i]];
+        int64:name = 0i64;
+        int64:fallback = -1i64;
+        if (s.kind == SvgSlotKind.ThemeVar) {
+            name = 0i64;
+            while (name < names.count) decreases (names.count - name) {
+                if (names[name] == s.name) { break; }
+                name = name + 1i64;
+            }
+            if (name == names.count) { drop list_push(@names, s.name); }
+            if (s.fallback >= 0i64) { fallback = slots.place[s.fallback]; }
+        }
+        drop put_word(@slot_words, s.kind =>! int64);
+        drop put_word(@slot_words, s.color => int64);
+        drop put_word(@slot_words, name);
+        drop put_word(@slot_words, fallback);
+        i = i + 1i64;
+    }
+    List<uint32>:name_words = raw list_init::<uint32>(8i64);
+    i = 0i64;
+    while (i < names.count) decreases (names.count - i) {
+        Span:s = w.paints.names[names[i]];
+        drop put_word(@name_words, l.out.bytes.count);
+        drop put_word(@name_words, s.to - s.from);
+        int64:k = s.from;
+        while (k < s.to) decreases (s.to - k) { drop list_push(@l.out.bytes, w.text.bytes[k]); k = k + 1i64; }
+        i = i + 1i64;
+    }
+
+    AssetSpace:space = l.out.space;
+    int64:total = HEAD_WORDS + l.out.nodes.count + l.out.outlines.count + l.out.strokes.count + l.out.dashes.count + slot_words.count + l.out.gradients.count + l.out.stops.count
+                  + l.out.images.count + name_words.count + ((l.out.bytes.count + 3i64) >> 2i64);
+    List<uint32>:words = raw list_init::<uint32>(total);
+    while (words.count < HEAD_WORDS) decreases (HEAD_WORDS - words.count) { drop list_push(@words, 0u32); }
+    words[AT_MAGIC] = SVG_ASSET_MAGIC;
+    words[AT_VERSION] = SVG_ASSET_VERSION =>! uint32;
+    words[AT_WORDS] = total =>! uint32;
+    words[AT_FLAGS] = (l.out.flags | (is (l.keep_ids) : ASSET_HAS_IDS : 0i64)) =>! uint32;
+    words[AT_SHIFT] = (space.shift & 4294967295i64) =>! uint32;
+    words[AT_TOLERANCE] = (2i64 * space.tolerance) =>! uint32;
+    drop set_long(@words, AT_VIEW_BOX, v.box.x);
+    drop set_long(@words, AT_VIEW_BOX + 2i64, v.box.y);
+    drop set_long(@words, AT_VIEW_BOX + 4i64, v.box.w);
+    drop set_long(@words, AT_VIEW_BOX + 6i64, v.box.h);
+    drop set_long(@words, AT_SIZE, v.width);
+    drop set_long(@words, AT_SIZE + 2i64, v.height);
+    words[AT_ASPECT] = (raw aspect_word(v.aspect)) =>! uint32;
+    words[AT_FEATURES] = w.features =>! uint32;
+    words[AT_LAYERS] = l.out.most_layers =>! uint32;
+    words[AT_EXTENT] = space.w =>! uint32;
+    words[AT_EXTENT + 1i64] = space.h =>! uint32;
+    drop set_section(@words, Section.Nodes, words.count, l.out.nodes.count / NODE_WORDS);
+    drop append(@words, @l.out.nodes);
+    drop set_section(@words, Section.Outlines, words.count, l.out.outlines.count);
+    drop append(@words, @l.out.outlines);
+    drop set_section(@words, Section.Strokes, words.count, l.out.strokes.count / STROKE_WORDS);
+    drop append(@words, @l.out.strokes);
+    drop set_section(@words, Section.Dashes, words.count, l.out.dashes.count);
+    drop append(@words, @l.out.dashes);
+    drop set_section(@words, Section.Slots, words.count, slot_words.count / SLOT_WORDS);
+    drop append(@words, @slot_words);
+    drop set_section(@words, Section.Gradients, words.count, l.out.gradients.count / GRADIENT_WORDS);
+    drop append(@words, @l.out.gradients);
+    drop set_section(@words, Section.Stops, words.count, l.out.stops.count / STOP_WORDS);
+    drop append(@words, @l.out.stops);
+    drop set_section(@words, Section.Images, words.count, l.out.images.count / IMAGE_WORDS);
+    drop append(@words, @l.out.images);
+    drop set_section(@words, Section.Names, words.count, names.count);
+    drop append(@words, @name_words);
+    drop set_section(@words, Section.Bytes, words.count, l.out.bytes.count);
+    i = 0i64;
+    while (i < l.out.bytes.count) decreases (l.out.bytes.count - i) {
+        int64:u = 0i64;
+        int64:k = 0i64;
+        while (k < 4i64) decreases (4i64 - k) {
+            if (i + k < l.out.bytes.count) { u = u | ((l.out.bytes[i + k] => int64) << (8i64 * k)); }
+            k = k + 1i64;
+        }
+        drop list_push(@words, u =>! uint32);
+        i = i + 4i64;
+    }
+    uint64:key = raw key_of_words(words[0i64...words.count], AT_KEY + 2i64);
+    words[AT_KEY] = (key & 4294967295u64) =>! uint32;
+    words[AT_KEY + 1i64] = (key >> 32u64) =>! uint32;
+    pass words;
+};
+
+// How much of its budget a compile used.
+#[derive(Copy)]
+pub struct:SvgCompileStats = { int64:text_bytes; int64:xml_nodes; int64:expanded_nodes; int64:commands; int64:style_ops; int64:arena_bytes; };
+
+// `words` is the asset if `status` is SVG_FINE, and empty otherwise.
+pub struct:CompiledSvg = { SvgStatus:status; List<uint32>:words; SvgCompileStats:stats; };
+
+// What the lists hold, in bytes.
+func:arena_bytes = int64(SvgWork->:w, SvgLowering->:l) never fails {
+    pass (raw work_bytes(w)) + (4i64 * (l.out.nodes.count + l.out.outlines.count + l.out.gradients.count + l.out.stops.count + l.out.images.count)) + l.out.bytes.count + l.loaded.count
+         + (56i64 * (l.parsed.count + l.curves.count + l.texts.count + l.text.outline.count)) + (32i64 * l.vertices.count) + (48i64 * l.places.count) + (8i64 * (l.line.count + l.border.count));
+};
+
+// Compiles the text or the packed text of an SVG file. The caller's hooks give it the outlines of text and pictures from elsewhere; no_hooks() has none.
+pub func:compile_svg_bytes<H: SvgHooks> = CompiledSvg(fixed uint8[]:bytes, SvgCompileOptions->:options, H->:hooks) never fails {
+    SvgBudget:b = options.budget;
+    SvgWork:w = raw svg_work(b, string_bytes(options.lang));
+    SvgCompileStats:stats = SvgCompileStats{ text_bytes: 0i64, xml_nodes: 0i64, expanded_nodes: 0i64, commands: 0i64, style_ops: 0i64, arena_bytes: 0i64 };
+    List<uint32>:nothing = raw list_init::<uint32>(0i64);
+    SvgStatus:s = raw unwrap_svg_or_svgz_utf8(bytes, b, @w.text);
+    if (s.code != SvgError.None) { pass CompiledSvg{ status: s, words: move(nothing), stats: stats }; }
+    stats.text_bytes = w.text.used;
+    int64:doc = raw open_document(@w, 0i64);
+    if (w.status.code != SvgError.None) { pass CompiledSvg{ status: w.status, words: move(nothing), stats: stats }; }
+
+    RootView:v = raw root_view(@w, doc);
+    SvgLowering:l = raw svg_lowering(raw asset_space(v.box, options.max_render_extent_px), b, options.keep_ids);
+    // Nothing is seen in a view box without a width or height, or whose shorter side is nothing next to the longer one
+    bool:visible = ((v.box.w > 0i64) && (v.box.h > 0i64) && (l.out.space.w > 0i64) && (l.out.space.h > 0i64));
+    // The id to draw goes behind the text, where names are compared
+    fixed uint8[]:id = string_bytes(options.root_id);
+    Span:only = Span{ from: w.text.used, to: w.text.used + id.len };
+    if (id.len > 0i64) {
+        drop make_room(@w.text, id.len);
+        int64:i = 0i64;
+        while (i < id.len) decreases (id.len - i) { w.text.bytes[w.text.used + i] = id[i]; i = i + 1i64; }
+        w.text.used = w.text.used + id.len;
+    }
+    if (visible) {
+        if (!(raw resolve_svg_tree_and_expand_use(@w, doc, only))) { pass CompiledSvg{ status: SvgStatus{ code: SvgError.NoSuchElement, at: 0i64 }, words: move(nothing), stats: stats }; }
+        if (w.status.code == SvgError.None) {
+            Open:all = NOTHING_OPEN;
+            all.stop = w.tree[0i64].last;
+            all.node = 0i64;
+            drop push_open(@w, @l, all);
+        }
+    }
+    while ((l.open_count > 0i64) && (w.status.code == SvgError.None)) unbounded {
+        drop advance(@w, @l, hooks);
+        if (l.out.full || w.css.full) { drop refuse(@w, SvgError.BudgetExceeded, 0i64); }
+        if ((raw arena_bytes(@w, @l)) > b.max_arena_bytes) { drop refuse(@w, SvgError.BudgetExceeded, 0i64); }
+    }
+    if (w.paints.full) { drop refuse(@w, SvgError.BudgetExceeded, 0i64); }
+    stats.xml_nodes = w.xml.nodes.count;
+    stats.expanded_nodes = raw min64(w.tree.count + l.shown, b.max_expanded_nodes);
+    stats.commands = b.max_contour_cmds - l.out.commands;
+    stats.style_ops = b.max_style_ops - w.css.ops;
+    stats.arena_bytes = raw arena_bytes(@w, @l);
+    if (w.status.code != SvgError.None) { pass CompiledSvg{ status: w.status, words: move(nothing), stats: stats }; }
+    pass CompiledSvg{ status: SVG_FINE, words: raw assemble(@w, @l, v), stats: stats };
+};

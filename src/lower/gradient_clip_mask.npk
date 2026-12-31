@@ -1,0 +1,291 @@
+mod:gradient_clip_mask;
+
+// Gradients in asset space, and the box of an element, to which gradients, clips and masks may refer.
+use "../contracts/compiled_ir.npk".*;
+use "../contracts/ext_ports.npk".{mixed_in_light};
+use "../contracts/svg_types.npk".*;
+use "../geom/affine.npk".*;
+use "../geom/fixed_math.npk".*;
+use "../geom/viewbox_affine.npk".*;
+use "../style/cascade_defs.npk".*;
+use "../style/css_color_vars.npk".*;
+use "../xml/names.npk".*;
+use "../xml/xml_tokenizer.npk".*;
+use "./asset_space.npk".*;
+
+// What to paint with: nothing, a slot or a gradient. `alpha` has 16 fractional bits.
+#[derive(Copy)]
+pub struct:PaintRef = { bool:some; SvgPaintKind:kind; int64:index; int64:alpha; int64:pattern; int64:about; };
+// `pattern` is an element, or -1. `about` is the node of the tree to whose units and box that refers, and `index` then the slot that stands in for it, or -1
+pub fixed PaintRef:PAINT_NOTHING = PaintRef{ some: false, kind: SvgPaintKind.Slot, index: 0i64, alpha: 0i64, pattern: -1i64, about: 0i64 };
+
+pub func:plain_paint = PaintRef(SvgPaintKind:kind, int64:index, int64:alpha) pure never fails {
+    pass PaintRef{ some: alpha > 0i64, kind: kind, index: index, alpha: alpha, pattern: -1i64, about: 0i64 };
+};
+
+pub func:times_alpha = int64(int64:a, int64:b) pure never fails { pass ((a * b) + 32768i64) >> 16i64; };
+
+// The map from a box of the size 1 to b, for units that are parts of an element's box. NOT_DRAWABLE for one without a width or height.
+pub func:box_map = Affine(Box:b) pure never fails {
+    if ((b.x1 <= b.x0) || (b.y1 <= b.y0)) { pass Affine{ a: 0i64, b: 0i64, c: 0i64, d: 0i64, e: 0i64, f: 0i64 }; }
+    int64:w = raw mul_div_round(b.x1 - b.x0, AFFINE_ONE, LOCAL_ONE);
+    int64:h = raw mul_div_round(b.y1 - b.y0, AFFINE_ONE, LOCAL_ONE);
+    pass Affine{ a: w, b: 0i64, c: 0i64, d: h, e: b.x0, f: b.y0 };
+};
+
+// Whether an attribute says objectBoundingBox (true) or userSpaceOnUse (false).
+pub func:in_box_units = bool(SvgWork->:w, int64:attribute, bool:otherwise) never fails {
+    if (attribute < 0i64) { pass otherwise; }
+    fixed uint8[]:b = w.text.bytes[0i64...w.text.used];
+    Span:s = raw trimmed(b, w.xml.attrs[attribute].from, w.xml.attrs[attribute].to);
+    if (raw text_is(b, s.from, s.to, "userSpaceOnUse")) { pass false; }
+    if (raw text_is(b, s.from, s.to, "objectBoundingBox")) { pass true; }
+    pass otherwise;
+};
+
+// The elements with one of two tags that a gradient or pattern takes attributes from: itself, the one that its href names, and so on, in w.spare. How many. One that comes again ends the row.
+pub func:reference_chain = int64(SvgWork->:w, int64:element, int64:tag, int64:other) never fails {
+    int64:n = 0i64;
+    int64:e = element;
+    while (e >= 0i64) unbounded {
+        int64:i = 0i64;
+        while (i < n) decreases (n - i) {
+            if (w.spare[i] == e) { pass n; }
+            i = i + 1i64;
+        }
+        if (n > w.budget.max_use_depth) {
+            drop exceeded(w, e);
+            pass n;
+        }
+        if (n < w.spare.count) { w.spare[n] = e; } else { drop list_push(@w.spare, e); }
+        n = n + 1i64;
+        int64:next = raw target_of(w, e);
+        if (next >= 0i64) {
+            int64:its = w.xml.nodes[next].tag;
+            if ((its != tag) && (its != other)) { next = -1i64; }
+        }
+        e = next;
+    }
+    pass n;
+};
+
+// The first attribute with a name in the row, from the element `from` on.
+pub func:chain_attribute = int64(SvgWork->:w, int64:from, int64:n, int64:name) never fails {
+    int64:i = from;
+    while (i < n) decreases (n - i) {
+        int64:a = raw attribute_of(@w.xml, w.spare[i], name);
+        if (a >= 0i64) { pass a; }
+        i = i + 1i64;
+    }
+    pass -1i64;
+};
+
+// A coordinate of a gradient, from the first element of its kind where it is a length. In units of a box, 1 is all of it.
+#[derive(Copy)]
+struct:ChainLength = { bool:given; int64:v; };
+
+func:chain_length = ChainLength(SvgWork->:w, int64:n, int64:name, bool:boxed, int64:font_size, int64:whole, int64:percent) never fails {
+    int64:unit_length = is (boxed) : LOCAL_ONE : whole;
+    int64:kind = w.xml.nodes[w.spare[0i64]].tag;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:a = -1i64;
+        if (w.xml.nodes[w.spare[i]].tag == kind) { a = raw attribute_of(@w.xml, w.spare[i], name); }
+        if (a >= 0i64) {
+            Length:k = raw parse_svg_length(w.text.bytes[0i64...w.text.used], w.xml.attrs[a].from, w.xml.attrs[a].to);
+            if (k.ok) { pass ChainLength{ given: true, v: raw length_in(k, font_size, unit_length) }; }
+        }
+        i = i + 1i64;
+    }
+    pass ChainLength{ given: false, v: raw length_in(Length{ ok: true, kind: LengthUnit.Percent, v: percent * LOCAL_ONE }, font_size, unit_length) };
+};
+
+#[derive(Copy)]
+struct:Stops = { int64:count; int64:last_slot; int64:last_alpha; };
+
+func:put_stop = NIL(AssetBuilder->:a, int64:offset, int64:slot, int64:alpha) never fails {
+    drop list_push(@a.stops, offset =>! uint32);
+    drop list_push(@a.stops, slot =>! uint32);
+    drop list_push(@a.stops, alpha =>! uint32);
+    a.commands = a.commands - 1i64;
+    if (a.commands < 0i64) { a.full = true; }
+    pass NIL;
+};
+
+fixed int64:LINEAR_PARTS = 16i64;
+
+// Colours that go from one stop to the next in linear light, as stops between which they go in sRGB. How many. None for colours that a theme decides.
+func:put_linear_stops = int64(SvgWork->:w, AssetBuilder->:a, Stops:before, int64:from, int64:to, int64:slot, int64:alpha) never fails {
+    SvgPaintSlot:p = w.paints.slots[before.last_slot];
+    SvgPaintSlot:q = w.paints.slots[slot];
+    if ((p.kind != SvgSlotKind.Literal) || (q.kind != SvgSlotKind.Literal)) {
+        w.features = w.features | SVG_HAS_LINEAR_RGB;
+        pass 0i64;
+    }
+    if ((p.color == q.color) || (to - from < 2i64 * LINEAR_PARTS)) { pass 0i64; }
+    int64:n = 0i64;
+    int64:i = 1i64;
+    while (i < LINEAR_PARTS) decreases (LINEAR_PARTS - i) {
+        uint32:c = raw mixed_in_light(p.color, q.color, i, LINEAR_PARTS);
+        int64:place = raw literal_slot(@w.paints, c);
+        drop put_stop(a, from + (((to - from) * i) / LINEAR_PARTS), place, before.last_alpha + (((alpha - before.last_alpha) * i) / LINEAR_PARTS));
+        n = n + 1i64;
+        i = i + 1i64;
+    }
+    pass n;
+};
+
+// Writes the stops of the first gradient of the chain that has any.
+func:put_stops = Stops(SvgWork->:w, AssetBuilder->:a, int64:n, bool:linear) never fails {
+    Stops:s = Stops{ count: 0i64, last_slot: 0i64, last_alpha: 0i64 };
+    int64:i = 0i64;
+    int64:child = -1i64;
+    while (i < n) decreases (n - i) {
+        child = w.xml.nodes[w.spare[i]].first;
+        while (child >= 0i64) decreases (w.xml.nodes.count - child) {
+            if (w.xml.nodes[child].tag == TAG_STOP) { break; }
+            child = w.xml.nodes[child].next;
+        }
+        if (child >= 0i64) { break; }
+        i = i + 1i64;
+    }
+    int64:offset = 0i64;
+    int64:last_offset = 0i64;
+    while (child >= 0i64) decreases (w.xml.nodes.count - child) {
+        if (w.xml.nodes[child].tag == TAG_STOP) {
+            int64:o = raw attribute_of(@w.xml, child, ATTR_OFFSET);
+            if (o >= 0i64) {
+                Part:p = raw parse_part(w.text.bytes[0i64...w.text.used], w.xml.attrs[o].from, w.xml.attrs[o].to);
+                // Never before the one that comes first
+                if (p.ok) { offset = raw max64(offset, p.v); }
+            }
+            int64:place = raw style_in_document(w, child);
+            Style:t = w.styles[place];
+            int64:slot = raw with_current_color(@w.paints, t.stop_color, t.color);
+            if (linear && (s.count > 0i64)) { s.count = s.count + (raw put_linear_stops(w, a, s, last_offset, offset, slot, t.stop_opacity)); }
+            s.last_slot = slot;
+            s.last_alpha = t.stop_opacity;
+            last_offset = offset;
+            drop put_stop(a, offset, slot, t.stop_opacity);
+            s.count = s.count + 1i64;
+        }
+        child = w.xml.nodes[child].next;
+        if (a.full) { pass s; }
+    }
+    pass s;
+};
+
+func:halved = int64(int64:v, int64:bits) pure never fails { pass (is (bits > 0i64) : (v + (1i64 << (bits - 1i64))) >> bits : v); };
+
+// The paint that a gradient gives an element, whose units `m` maps to those of the root, and whose box and view are given. Nothing when it can't be painted, so that
+// the fallback counts.
+pub func:gradient_paint = PaintRef(SvgWork->:w, AssetBuilder->:a, int64:gradient, Affine:m, Box:box, int64:view_w, int64:view_h, int64:alpha) never fails {
+    int64:style = raw style_in_document(w, gradient);
+    int64:font = w.styles[style].font_size;
+    int64:n = raw reference_chain(w, gradient, TAG_LINEAR_GRADIENT, TAG_RADIAL_GRADIENT);
+    bool:radial = (w.xml.nodes[gradient].tag == TAG_RADIAL_GRADIENT);
+    bool:boxed = raw in_box_units(w, raw chain_attribute(w, 0i64, n, ATTR_GRADIENT_UNITS), true);
+    Affine:g = m;
+    if (boxed) {
+        Affine:b = raw box_map(box);
+        if (!(raw drawable(b))) { pass PAINT_NOTHING; }
+        g = raw compose(m, b);
+    }
+    // The first transform that is one, and with which something can be drawn
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        int64:e = w.spare[k];
+        int64:a = raw attribute_of(@w.xml, e, ATTR_GRADIENT_TRANSFORM);
+        if (a >= 0i64) {
+            TransformResult:own = raw parse_transform_list(w.text.bytes[0i64...w.text.used], w.xml.attrs[a].from, w.xml.attrs[a].to, false);
+            if (own.ok) {
+                Affine:turned = raw map_of(w, e, raw style_in_document(w, e), ATTR_GRADIENT_TRANSFORM, is (boxed) : LOCAL_ONE : view_w, is (boxed) : LOCAL_ONE : view_h);
+                if (raw drawable(turned)) { g = raw compose(g, turned); }
+                break;
+            }
+        }
+        k = k + 1i64;
+    }
+    if (!(raw drawable(g))) { pass PAINT_NOTHING; }
+    SvgSpread:spread = SvgSpread.Pad;
+    int64:s = raw chain_attribute(w, 0i64, n, ATTR_SPREAD_METHOD);
+    if (s >= 0i64) {
+        Span:v = raw trimmed(w.text.bytes[0i64...w.text.used], w.xml.attrs[s].from, w.xml.attrs[s].to);
+        if (raw is_word(w.text.bytes[0i64...w.text.used], v, "reflect")) { spread = SvgSpread.Reflect; }
+        if (raw is_word(w.text.bytes[0i64...w.text.used], v, "repeat")) { spread = SvgSpread.Repeat; }
+    }
+    // Where it goes from and to, first as points of asset space: v[0..5]
+    int64[8]:v = [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64];
+    bool:one_colour = false;
+    int64:radius = 0i64;
+    if (radial) {
+        int64:diagonal = raw view_diagonal(view_w, view_h);
+        int64:cx = (raw chain_length(w, n, ATTR_CX, boxed, font, view_w, 50i64)).v;
+        int64:cy = (raw chain_length(w, n, ATTR_CY, boxed, font, view_h, 50i64)).v;
+        int64:r = (raw chain_length(w, n, ATTR_R, boxed, font, diagonal, 50i64)).v;
+        ChainLength:ffx = raw chain_length(w, n, ATTR_FX, boxed, font, view_w, 50i64);
+        ChainLength:ffy = raw chain_length(w, n, ATTR_FY, boxed, font, view_h, 50i64);
+        ChainLength:ffr = raw chain_length(w, n, ATTR_FR, boxed, font, diagonal, 0i64);
+        int64:fx = is (ffx.given) : ffx.v : cx;
+        int64:fy = is (ffy.given) : ffy.v : cy;
+        one_colour = (r <= 0i64);
+        r = raw max64(r, 0i64);
+        Point:o = raw to_asset(a.space, g, cx, cy);
+        Point:p = raw way_to_asset(a.space, g, r, 0i64);
+        Point:q = raw way_to_asset(a.space, g, 0i64, r);
+        int64:ux = raw mul_div_round(fx - cx, Q30, r);
+        int64:uy = raw mul_div_round(fy - cy, Q30, r);
+        v = [o.x, o.y, p.x, p.y, q.x, q.y, raw clamp64((ux + 8192i64) >> 14i64, -2147483647i64, 2147483647i64), raw clamp64((uy + 8192i64) >> 14i64, -2147483647i64, 2147483647i64)];
+        radius = raw clamp64((raw mul_div_round(ffr.v, Q30, r)) >> 14i64, 0i64, 2147483647i64);
+        // Two circles that are the same: the first colour inside of them, and the last outside
+        if ((radius == Q16) && (v[6i64] == 0i64) && (v[7i64] == 0i64)) { radius = radius - 1i64; }
+    } else {
+        int64:x1 = (raw chain_length(w, n, ATTR_X1, boxed, font, view_w, 0i64)).v;
+        int64:y1 = (raw chain_length(w, n, ATTR_Y1, boxed, font, view_h, 0i64)).v;
+        int64:x2 = (raw chain_length(w, n, ATTR_X2, boxed, font, view_w, 100i64)).v;
+        int64:y2 = (raw chain_length(w, n, ATTR_Y2, boxed, font, view_h, 0i64)).v;
+        Point:o = raw to_asset(a.space, g, x1, y1);
+        Point:p = raw way_to_asset(a.space, g, x2 - x1, y2 - y1);
+        // A line of one colour goes across in the units of the gradient, and somehow in asset space. The end moves on it until the way is across to it again
+        Point:q = raw way_to_asset(a.space, g, y1 - y2, x2 - x1);
+        int128:along = ((p.x => int128) * (q.x => int128)) + ((p.y => int128) * (q.y => int128));
+        int128:whole = ((q.x => int128) * (q.x => int128)) + ((q.y => int128) * (q.y => int128));
+        int64:less = 0i64;
+        while ((whole >= 4611686018427387904i128) && (less < 64i64)) decreases (64i64 - less) {
+            whole = whole >> 1i128;
+            along = along >> 1i128;
+            less = less + 1i64;
+        }
+        int64:k = raw narrowed(along);
+        int64:l = raw narrowed(whole);
+        p.x = p.x - (raw mul_div_round(q.x, k, l));
+        p.y = p.y - (raw mul_div_round(q.y, k, l));
+        one_colour = ((p.x == 0i64) && (p.y == 0i64));
+        v = [o.x, o.y, o.x + p.x, o.y + p.y, 0i64, 0i64, 0i64, 0i64];
+    }
+    int64:first = a.stops.count / STOP_WORDS;
+    Stops:stops = raw put_stops(w, a, n, w.styles[style].linear_rgb);
+    if (stops.count == 0i64) { pass PAINT_NOTHING; }
+    if ((stops.count == 1i64) || one_colour) { pass (raw plain_paint(SvgPaintKind.Slot, stops.last_slot, raw times_alpha(alpha, stops.last_alpha))); }
+
+    int64:most = 0i64;
+    int64:i = 0i64;
+    while (i < 6i64) decreases (6i64 - i) { most = raw max64(most, raw abs64(v[i])); i = i + 1i64; }
+    int64:scale = raw max64((raw bit_length(most)) - 31i64, 0i64);
+    i = 0i64;
+    while (i < 6i64) decreases (6i64 - i) { v[i] = raw clamp64(raw halved(v[i], scale), -2147483647i64, 2147483647i64); i = i + 1i64; }
+    int64:place = a.gradients.count / GRADIENT_WORDS;
+    drop list_push(@a.gradients, ((is (radial) : 1i64 : 0i64) | ((spread =>! int64) << 4i64)) =>! uint32);
+    i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) { drop list_push(@a.gradients, (v[i] & 4294967295i64) =>! uint32); i = i + 1i64; }
+    drop list_push(@a.gradients, first =>! uint32);
+    drop list_push(@a.gradients, stops.count =>! uint32);
+    drop list_push(@a.gradients, scale =>! uint32);
+    drop list_push(@a.gradients, radius =>! uint32);
+    pass (raw plain_paint(SvgPaintKind.Gradient, place, alpha));
+};
+
+// What a percentage of neither a width nor a height refers to: the diagonal of the view, divided by the square root of two.
+pub func:view_diagonal = int64(int64:w, int64:h) pure never fails {
+    pass (raw isqrt_floor_128((((w => int128) * (w => int128)) + ((h => int128) * (h => int128))) >> 1i128));
+};

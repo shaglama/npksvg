@@ -1,0 +1,494 @@
+mod:binary_svg_cache;
+
+// Many assets in one row of words, found by their names, and the check that an asset from outside is what a compile could have made. After it nothing that reads the asset
+// can leave the words, or go on without end.
+//
+// A pack begins with its head: two words of magic, a version, flags (0), how many words there are, XXH64 of all that follow it, and where the directory, the names of variables
+// and the bytes of all names are. The assets of a pack name their variables by the list of the pack, and have none of their own.
+use "../contracts/compiled_ir.npk".*;
+use "../contracts/ext_ports.npk".{key_of_words};
+use "../contracts/svg_types.npk".*;
+use "../geom/fixed_math.npk".*;
+
+pub fixed uint32:PACK_MAGIC_0 = 1397444686u32;      // NPKS
+pub fixed uint32:PACK_MAGIC_1 = 826427222u32;       // VGB1
+pub fixed int64:PACK_VERSION = 1i64;
+pub fixed int64:PACK_HEAD_WORDS = 16i64;
+fixed int64:PACK_AT_WORDS = 4i64;
+fixed int64:PACK_AT_KEY = 5i64;
+fixed int64:PACK_AT_DIRECTORY = 7i64;       // where it begins, and how many entries it has
+fixed int64:PACK_AT_NAMES = 9i64;
+fixed int64:PACK_AT_BYTES = 11i64;
+fixed int64:ENTRY_WORDS = 4i64;             // the name in the bytes, its length, and where the asset begins and how many words it has
+
+// --- What makes an asset good
+
+func:in_range = bool(int64:from, int64:count, int64:size, int64:most) pure never fails {
+    pass ((from >= 0i64) && (count >= 0i64) && (count <= 1073741824i64) && (from <= most) && (count * size <= most - from));
+};
+
+func:section_is_good = bool(fixed uint32[]:w, Section:s, int64:size) never fails {
+    int64:from = raw section_from(w, s);
+    int64:count = raw section_count(w, s);
+    if (s == Section.Bytes) {
+        count = (count + 3i64) >> 2i64;
+    }
+    pass ((from >= HEAD_WORDS) && (raw in_range(from, count, size, w.len)));
+};
+
+fixed int64:MOST_COORDINATE = 1073741824i64;
+
+// Whether the outline from `from` on, in words of its section, is one: shapes that begin with CMD_MOVE. `lines` may stay open.
+func:outline_is_good = bool(fixed uint32[]:w, int64:from, int64:count, bool:lines) never fails {
+    int64:base = (raw section_from(w, Section.Outlines)) + from;
+    int64:i = 0i64;
+    bool:open = false;
+    while (i < count) decreases (count - i) {
+        int64:k = raw word_at(w, base + i);
+        if (k > CMD_CLOSE) { pass false; }
+        int64:size = is (k == CMD_QUAD) : 5i64 : (is (k == CMD_CLOSE) : 1i64 : 3i64);
+        if (size > count - i) { pass false; }
+        if (k == CMD_MOVE) {
+            if (open && (!lines)) { pass false; }
+            open = true;
+        } else {
+            if (!open) { pass false; }
+            if (k == CMD_CLOSE) { open = false; }
+        }
+        int64:j = 1i64;
+        while (j < size) decreases (size - j) {
+            if ((raw abs64(raw signed_at(w, base + i + j))) > MOST_COORDINATE) { pass false; }
+            j = j + 1i64;
+        }
+        i = i + size;
+    }
+    pass ((count > 0i64) && ((!open) || lines));
+};
+
+func:slots_are_good = bool(fixed uint32[]:w) never fails {
+    int64:n = raw section_count(w, Section.Slots);
+    int64:at = raw section_from(w, Section.Slots);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:kind = raw word_at(w, at);
+        int64:fallback = raw signed_at(w, at + 3i64);
+        // Always one before: so no row of fallbacks goes round in a circle
+        if ((kind > 3i64) || ((raw word_at(w, at + 2i64)) >= 64i64) || (fallback < -1i64) || (fallback >= i)) { pass false; }
+        at = at + SLOT_WORDS;
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+func:gradients_are_good = bool(fixed uint32[]:w) never fails {
+    int64:stops = raw section_count(w, Section.Stops);
+    int64:slots = raw section_count(w, Section.Slots);
+    int64:next = 0i64;
+    int64:n = raw section_count(w, Section.Gradients);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        SvgGradientDef:g = raw svg_gradient(w, i);
+        int64:head = raw word_at(w, (raw section_from(w, Section.Gradients)) + (i * GRADIENT_WORDS));
+        if (((head & 15i64) > 1i64) || ((head >> 4i64) > 2i64) || (g.scale > 32i64) || (g.fr > 2147483647i64)) { pass false; }
+        // Each has its own, one behind the other
+        if ((g.stop_from < next) || (g.stop_count < 1i64) || (!(raw in_range(g.stop_from, g.stop_count, 1i64, stops)))) { pass false; }
+        next = g.stop_from + g.stop_count;
+        int64:before = 0i64;
+        int64:k = 0i64;
+        while (k < g.stop_count) decreases (g.stop_count - k) {
+            SvgStop:s = raw svg_stop(w, g.stop_from + k);
+            if ((s.offset < before) || (s.offset > Q16) || (s.slot >= slots) || (s.alpha > Q16)) { pass false; }
+            before = s.offset;
+            k = k + 1i64;
+        }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+func:rest_is_good = bool(fixed uint32[]:w) never fails {
+    int64:bytes = raw section_count(w, Section.Bytes);
+    int64:n = raw section_count(w, Section.Images);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        SvgImage:m = raw svg_image(w, i);
+        int64:head = raw word_at(w, (raw section_from(w, Section.Images)) + (i * IMAGE_WORDS));
+        if ((head > 19i64) || (m.w < 1i64) || (m.h < 1i64) || (m.w > 1073741824i64) || (m.h > 1073741824i64) || (!(raw in_range(m.from, m.len, 1i64, bytes)))) { pass false; }
+        i = i + 1i64;
+    }
+    int64:next = 0i64;
+    n = raw section_count(w, Section.Strokes);
+    i = 0i64;
+    while (i < n) decreases (n - i) {
+        SvgStrokeStyle:s = raw svg_stroke_style(w, i);
+        int64:kinds = raw word_at(w, (raw section_from(w, Section.Strokes)) + (i * STROKE_WORDS) + 1i64);
+        if (((kinds & 15i64) > 2i64) || ((kinds >> 4i64) > 3i64) || (s.miter < Q16) || (s.miter > 64i64 * Q16)) { pass false; }
+        if ((s.dash_from < next) || (!(raw in_range(s.dash_from, s.dash_count, 1i64, raw section_count(w, Section.Dashes))))) { pass false; }
+        next = s.dash_from + s.dash_count;
+        i = i + 1i64;
+    }
+    n = raw section_count(w, Section.Names);
+    i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:at = (raw section_from(w, Section.Names)) + (i * NAME_WORDS);
+        if (!(raw in_range(raw word_at(w, at), raw word_at(w, at + 1i64), 1i64, bytes))) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+// Whether words from outside are an asset that can be read, emitted and searched. It takes a time that grows with their number and no faster.
+pub func:validate_svg_asset = bool(fixed uint32[]:w) never fails {
+    if (w.len < HEAD_WORDS) { pass false; }
+    if ((w[AT_MAGIC] != SVG_ASSET_MAGIC) || ((raw word_at(w, AT_VERSION)) != SVG_ASSET_VERSION) || ((raw word_at(w, AT_WORDS)) != w.len)) { pass false; }
+    if (!((raw section_is_good(w, Section.Nodes, NODE_WORDS)) && (raw section_is_good(w, Section.Outlines, 1i64)) && (raw section_is_good(w, Section.Strokes, STROKE_WORDS))
+          && (raw section_is_good(w, Section.Dashes, 1i64)) && (raw section_is_good(w, Section.Slots, SLOT_WORDS)) && (raw section_is_good(w, Section.Gradients, GRADIENT_WORDS))
+          && (raw section_is_good(w, Section.Stops, STOP_WORDS)) && (raw section_is_good(w, Section.Images, IMAGE_WORDS)) && (raw section_is_good(w, Section.Names, NAME_WORDS))
+          && (raw section_is_good(w, Section.Bytes, 1i64)))) { pass false; }
+    SvgInfo:info = raw svg_info(w);
+    if ((info.extent_w > 134217728i64) || (info.extent_h > 134217728i64) || (info.names > 64i64)) { pass false; }
+    if ((info.nodes > 0i64) && ((info.extent_w < 1i64) || (info.extent_h < 1i64))) { pass false; }
+    if (!((raw slots_are_good(w)) && (raw gradients_are_good(w)) && (raw rest_is_good(w)))) { pass false; }
+
+    // What is open: 1 a clip, 2 a layer, 3 a mask
+    uint8[1024]:open = [];
+    int64:depth = 0i64;
+    int64:layers = 0i64;
+    int64:next = 0i64;                  // outlines come one behind the other, so that none is read twice
+    int64:outlines = raw section_count(w, Section.Outlines);
+    int64:bytes = raw section_count(w, Section.Bytes);
+    int64:i = 0i64;
+    while (i < info.nodes) decreases (info.nodes - i) {
+        SvgDrawNode:n = raw svg_node(w, i);
+        if (((raw word_at(w, (raw section_from(w, Section.Nodes)) + (i * NODE_WORDS))) & 15i64) > 9i64) { pass false; }
+        if ((n.alpha > Q16) || (!(raw in_range(n.id_from, n.id_len, 1i64, bytes)))) { pass false; }
+        if ((n.bounds.x0 > n.bounds.x1) || (n.bounds.y0 > n.bounds.y1)) { pass false; }
+        bool:line = (n.kind == SvgNodeKind.Stroke);
+        if ((n.kind == SvgNodeKind.Path) || line || (n.kind == SvgNodeKind.ClipPath)) {
+            if ((n.from < next) || (!(raw in_range(n.from, n.count, 1i64, outlines)))) { pass false; }
+            if (!(raw outline_is_good(w, n.from, n.count, line))) { pass false; }
+            next = n.from + n.count;
+        }
+        if ((n.kind == SvgNodeKind.Path) || line) {
+            if (n.paint >= (is (n.paint_kind == SvgPaintKind.Gradient) : raw section_count(w, Section.Gradients) : raw section_count(w, Section.Slots))) { pass false; }
+        }
+        if (line) { if ((n.stroke < 0i64) || (n.stroke >= (raw section_count(w, Section.Strokes)))) { pass false; } }
+        if (n.kind == SvgNodeKind.Image) { if ((n.stroke < 0i64) || (n.stroke >= (raw section_count(w, Section.Images)))) { pass false; } }
+        int64:opens = 0i64;
+        int64:closes = 0i64;
+        pick (n.kind) {
+            (SvgNodeKind.ClipRect, SvgNodeKind.ClipPath) { opens = 1i64; },
+            (SvgNodeKind.Layer) { opens = 2i64; },
+            (SvgNodeKind.Mask) { opens = 3i64; },
+            (SvgNodeKind.PopClip) { closes = 1i64; },
+            (SvgNodeKind.PopLayer) { closes = 2i64; },
+            (SvgNodeKind.EndMask) { closes = 3i64; },
+            (*) { }
+        }
+        if (opens > 0i64) {
+            if (depth >= MOST_NESTED) { pass false; }
+            // A mask is for the layer that it is in
+            if (opens == 3i64) {
+                if (depth == 0i64) { pass false; }
+                if (open[depth - 1i64] != 2u8) { pass false; }
+            }
+            if ((opens == 2i64) && (n.paint >= BLEND_MODES)) { pass false; }
+            open[depth] = opens =>! uint8;
+            depth = depth + 1i64;
+            if (opens > 1i64) { layers = layers + 1i64; }
+            if (layers > info.layers) { pass false; }
+        }
+        if (closes > 0i64) {
+            if (depth == 0i64) { pass false; }
+            depth = depth - 1i64;
+            if (open[depth] != (closes =>! uint8)) { pass false; }
+            if (closes > 1i64) { layers = layers - 1i64; }
+        }
+        i = i + 1i64;
+    }
+    pass (depth == 0i64);
+};
+
+// --- Writing packs
+
+#[derive(Copy)]
+struct:PackItem = { int64:name; int64:len; int64:from; int64:words; };      // in `bytes` and `assets`
+
+pub struct:SvgPackBuilder = { List<PackItem>:items; List<uint32>:assets; List<uint8>:bytes; List<PackItem>:variables; };    // of the last only the names count
+
+pub func:svg_pack_builder = SvgPackBuilder() never fails {
+    pass SvgPackBuilder{ items: raw list_init::<PackItem>(16i64), assets: raw list_init::<uint32>(1024i64), bytes: raw list_init::<uint8>(256i64), variables: raw list_init::<PackItem>(4i64) };
+};
+
+func:same_bytes = bool(List<uint8>->:b, int64:from, int64:len, fixed uint32[]:asset, int64:at) never fails {
+    int64:i = 0i64;
+    while (i < len) decreases (len - i) {
+        if ((<-b)[from + i] != (raw svg_byte(asset, at + i))) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+// Adds an asset with a name. BadAsset for one that isn't good or that comes out of a pack and has variables, and BudgetExceeded when all of them together name more than 64 variables.
+pub func:pack_add = SvgError(SvgPackBuilder->:p, fixed uint8[]:name, fixed uint32[]:asset) never fails {
+    if (!(raw validate_svg_asset(asset))) { pass SvgError.BadAsset; }
+    int64:n = raw section_count(asset, Section.Names);
+    int64:slots = raw section_count(asset, Section.Slots);
+    int64:i = 0i64;
+    while (i < slots) decreases (slots - i) {
+        int64:at = (raw section_from(asset, Section.Slots)) + (i * SLOT_WORDS);
+        if ((asset[at] == 2u32) && ((raw word_at(asset, at + 2i64)) >= n)) { pass SvgError.BadAsset; }
+        i = i + 1i64;
+    }
+    // The place of each of its variables in the list of the pack
+    int64[64]:places = [];
+    i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:at = (raw section_from(asset, Section.Names)) + (i * NAME_WORDS);
+        int64:from = raw word_at(asset, at);
+        int64:len = raw word_at(asset, at + 1i64);
+        int64:k = 0i64;
+        while (k < p.variables.count) decreases (p.variables.count - k) {
+            if (p.variables[k].len == len) { if (raw same_bytes(@p.bytes, p.variables[k].name, len, asset, from)) { break; } }
+            k = k + 1i64;
+        }
+        if (k == p.variables.count) {
+            if (k >= 64i64) { pass SvgError.BudgetExceeded; }
+            drop list_push(@p.variables, PackItem{ name: p.bytes.count, len: len, from: 0i64, words: 0i64 });
+            int64:j = 0i64;
+            while (j < len) decreases (len - j) { drop list_push(@p.bytes, raw svg_byte(asset, from + j)); j = j + 1i64; }
+        }
+        places[i] = k;
+        i = i + 1i64;
+    }
+    int64:from = p.assets.count;
+    i = 0i64;
+    while (i < asset.len) decreases (asset.len - i) { drop list_push(@p.assets, asset[i]); i = i + 1i64; }
+    // Its slots now name the variables of the pack, and its own list is empty
+    i = 0i64;
+    while (i < slots) decreases (slots - i) {
+        int64:at = from + (raw section_from(asset, Section.Slots)) + (i * SLOT_WORDS);
+        if (p.assets[at] == 2u32) { p.assets[at + 2i64] = places[p.assets[at + 2i64] => int64] =>! uint32; }
+        i = i + 1i64;
+    }
+    p.assets[from + AT_SECTIONS + (2i64 * (Section.Names =>! int64)) + 1i64] = 0u32;
+    PackItem:item = PackItem{ name: p.bytes.count, len: name.len, from: from, words: asset.len };
+    i = 0i64;
+    while (i < name.len) decreases (name.len - i) { drop list_push(@p.bytes, name[i]); i = i + 1i64; }
+    drop list_push(@p.items, item);
+    pass SvgError.None;
+};
+
+// -1, 0 or 1 for two names.
+func:compare_items = int64(List<uint8>->:b, PackItem:p, PackItem:q) never fails {
+    int64:i = 0i64;
+    while ((i < p.len) && (i < q.len)) decreases (p.len - i) {
+        uint8:u = (<-b)[p.name + i];
+        uint8:v = (<-b)[q.name + i];
+        if (u != v) { pass (is (u < v) : -1i64 : 1i64); }
+        i = i + 1i64;
+    }
+    pass (is (p.len < q.len) : -1i64 : (is (p.len > q.len) : 1i64 : 0i64));
+};
+
+func:put = NIL(List<uint32>->:l, int64:v) never fails { drop list_push(l, (v & 4294967295i64) =>! uint32); pass NIL; };
+
+// All of it as one row of words, which doesn't depend on the order in which the assets came. Empty when two have the same name.
+pub func:write_svg_pack = List<uint32>(SvgPackBuilder->:p) never fails {
+    // A heap of the entries: the largest name goes to the end, again and again
+    int64:n = p.items.count;
+    int64:i = n / 2i64;
+    int64:left = n;
+    while ((i > 0i64) || (left > 1i64)) decreases (i + left) {
+        if (i > 0i64) { i = i - 1i64; }
+        else {
+            left = left - 1i64;
+            PackItem:last = p.items[left];
+            p.items[left] = p.items[0i64];
+            p.items[0i64] = last;
+        }
+        int64:at = i;
+        while ((2i64 * at) + 1i64 < left) decreases (left - at) {
+            int64:child = (2i64 * at) + 1i64;
+            if (child + 1i64 < left) { if ((raw compare_items(@p.bytes, p.items[child], p.items[child + 1i64])) < 0i64) { child = child + 1i64; } }
+            if ((raw compare_items(@p.bytes, p.items[at], p.items[child])) >= 0i64) { break; }
+            PackItem:other = p.items[at];
+            p.items[at] = p.items[child];
+            p.items[child] = other;
+            at = child;
+        }
+    }
+    // The variables in the order of their names, and where each one went
+    int64[64]:order = [];
+    int64[64]:places = [];
+    i = 0i64;
+    while (i < p.variables.count) decreases (p.variables.count - i) {
+        int64:at = i;
+        while (at > 0i64) decreases at {
+            if ((raw compare_items(@p.bytes, p.variables[order[at - 1i64]], p.variables[i])) < 0i64) { break; }
+            order[at] = order[at - 1i64];
+            at = at - 1i64;
+        }
+        order[at] = i;
+        i = i + 1i64;
+    }
+    i = 0i64;
+    while (i < p.variables.count) decreases (p.variables.count - i) { places[order[i]] = i; i = i + 1i64; }
+    List<uint32>:w = raw list_init::<uint32>(PACK_HEAD_WORDS + (ENTRY_WORDS * n) + p.assets.count);
+    i = 1i64;
+    while (i < n) decreases (n - i) {
+        if ((raw compare_items(@p.bytes, p.items[i - 1i64], p.items[i])) == 0i64) { pass w; }
+        i = i + 1i64;
+    }
+    i = 0i64;
+    while (i < PACK_HEAD_WORDS) decreases (PACK_HEAD_WORDS - i) { drop list_push(@w, 0u32); i = i + 1i64; }
+    int64:names = PACK_HEAD_WORDS + (ENTRY_WORDS * n);
+    int64:bytes = names + (NAME_WORDS * p.variables.count);
+    // The names in their own order, which is that of the entries
+    int64:length = 0i64;
+    i = 0i64;
+    while (i < n) decreases (n - i) { length = length + p.items[i].len; i = i + 1i64; }
+    i = 0i64;
+    while (i < p.variables.count) decreases (p.variables.count - i) { length = length + p.variables[i].len; i = i + 1i64; }
+    int64:next = bytes + ((length + 3i64) >> 2i64);
+    List<uint8>:text = raw list_init::<uint8>(length);
+    i = 0i64;
+    while (i < n) decreases (n - i) {
+        PackItem:e = p.items[i];
+        drop put(@w, text.count);
+        drop put(@w, e.len);
+        drop put(@w, next);
+        drop put(@w, e.words);
+        next = next + e.words;
+        int64:k = 0i64;
+        while (k < e.len) decreases (e.len - k) { drop list_push(@text, p.bytes[e.name + k]); k = k + 1i64; }
+        i = i + 1i64;
+    }
+    i = 0i64;
+    while (i < p.variables.count) decreases (p.variables.count - i) {
+        PackItem:e = p.variables[order[i]];
+        drop put(@w, text.count);
+        drop put(@w, e.len);
+        int64:k = 0i64;
+        while (k < e.len) decreases (e.len - k) { drop list_push(@text, p.bytes[e.name + k]); k = k + 1i64; }
+        i = i + 1i64;
+    }
+    i = 0i64;
+    while (i < length) decreases (length - i) {
+        int64:u = 0i64;
+        int64:k = 0i64;
+        while (k < 4i64) decreases (4i64 - k) { if (i + k < length) { u = u | ((text[i + k] => int64) << (8i64 * k)); } k = k + 1i64; }
+        drop put(@w, u);
+        i = i + 4i64;
+    }
+    i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:from = w.count;
+        int64:k = 0i64;
+        while (k < p.items[i].words) decreases (p.items[i].words - k) { drop list_push(@w, p.assets[p.items[i].from + k]); k = k + 1i64; }
+        int64:at = from + (raw section_from(w[from...w.count], Section.Slots));
+        int64:slots = raw section_count(w[from...w.count], Section.Slots);
+        while (slots > 0i64) decreases slots {
+            if (w[at] == 2u32) { w[at + 2i64] = places[w[at + 2i64] => int64] =>! uint32; }
+            at = at + SLOT_WORDS;
+            slots = slots - 1i64;
+        }
+        uint64:own = raw key_of_words(w[(from + AT_KEY + 2i64)...w.count], 0i64);
+        w[from + AT_KEY] = (own & 4294967295u64) =>! uint32;
+        w[from + AT_KEY + 1i64] = (own >> 32u64) =>! uint32;
+        i = i + 1i64;
+    }
+    w[0i64] = PACK_MAGIC_0;
+    w[1i64] = PACK_MAGIC_1;
+    w[2i64] = PACK_VERSION =>! uint32;
+    w[PACK_AT_WORDS] = w.count =>! uint32;
+    w[PACK_AT_DIRECTORY] = PACK_HEAD_WORDS =>! uint32;
+    w[PACK_AT_DIRECTORY + 1i64] = n =>! uint32;
+    w[PACK_AT_NAMES] = names =>! uint32;
+    w[PACK_AT_NAMES + 1i64] = p.variables.count =>! uint32;
+    w[PACK_AT_BYTES] = bytes =>! uint32;
+    w[PACK_AT_BYTES + 1i64] = length =>! uint32;
+    uint64:key = raw key_of_words(w[0i64...w.count], PACK_AT_DIRECTORY);
+    w[PACK_AT_KEY] = (key & 4294967295u64) =>! uint32;
+    w[PACK_AT_KEY + 1i64] = (key >> 32u64) =>! uint32;
+    pass w;
+};
+
+// --- Reading packs
+
+#[derive(Copy)]
+pub struct:SvgPack = { bool:ok; int64:count; int64:directory; int64:names; int64:name_count; int64:bytes; int64:byte_count; };
+
+fixed SvgPack:NO_PACK = SvgPack{ ok: false, count: 0i64, directory: 0i64, names: 0i64, name_count: 0i64, bytes: 0i64, byte_count: 0i64 };
+
+func:pack_byte = uint8(fixed uint32[]:w, SvgPack:p, int64:i) never fails { pass (((raw word_at(w, p.bytes + (i >> 2i64))) >> (8i64 * (i & 3i64))) & 255i64) =>! uint8; };
+
+// Opens a pack. Its head and directory are checked, and with `verify_checksum` all of its words against their checksum, which finds damage and no malice. The assets are checked when they are fetched.
+pub func:open_svg_pack = SvgPack(fixed uint32[]:w, bool:verify_checksum) never fails {
+    if (w.len < PACK_HEAD_WORDS) { pass NO_PACK; }
+    if ((w[0i64] != PACK_MAGIC_0) || (w[1i64] != PACK_MAGIC_1) || (w[2i64] != (PACK_VERSION =>! uint32)) || (w[3i64] != 0u32) || ((raw word_at(w, PACK_AT_WORDS)) != w.len)) { pass NO_PACK; }
+    SvgPack:p = SvgPack{ ok: true, count: raw word_at(w, PACK_AT_DIRECTORY + 1i64), directory: raw word_at(w, PACK_AT_DIRECTORY), names: raw word_at(w, PACK_AT_NAMES),
+                         name_count: raw word_at(w, PACK_AT_NAMES + 1i64), bytes: raw word_at(w, PACK_AT_BYTES), byte_count: raw word_at(w, PACK_AT_BYTES + 1i64) };
+    if (!((raw in_range(p.directory, p.count, ENTRY_WORDS, w.len)) && (raw in_range(p.names, p.name_count, NAME_WORDS, w.len)) && (raw in_range(p.bytes, (p.byte_count + 3i64) >> 2i64, 1i64, w.len))
+          && (p.name_count <= 64i64))) { pass NO_PACK; }
+    int64:i = 0i64;
+    while (i < p.count + p.name_count) decreases (p.count + p.name_count - i) {
+        int64:at = is (i < p.count) : p.directory + (i * ENTRY_WORDS) : p.names + ((i - p.count) * NAME_WORDS);
+        if (!(raw in_range(raw word_at(w, at), raw word_at(w, at + 1i64), 1i64, p.byte_count))) { pass NO_PACK; }
+        if (i < p.count) { if (!(raw in_range(raw word_at(w, at + 2i64), raw word_at(w, at + 3i64), 1i64, w.len))) { pass NO_PACK; } }
+        i = i + 1i64;
+    }
+    if (verify_checksum) {
+        uint64:key = raw key_of_words(w, PACK_AT_DIRECTORY);
+        if ((w[PACK_AT_KEY] != ((key & 4294967295u64) =>! uint32)) || (w[PACK_AT_KEY + 1i64] != ((key >> 32u64) =>! uint32))) { pass NO_PACK; }
+    }
+    pass p;
+};
+
+// The entry with a name, or -1.
+pub func:pack_find = int64(fixed uint32[]:w, SvgPack:p, fixed uint8[]:name) never fails {
+    int64:low = 0i64;
+    int64:high = p.count;
+    while (low < high) decreases (high - low) {
+        int64:middle = (low + high) >> 1i64;
+        int64:at = raw word_at(w, p.directory + (middle * ENTRY_WORDS));
+        int64:len = raw word_at(w, p.directory + (middle * ENTRY_WORDS) + 1i64);
+        int64:order = 0i64;
+        int64:i = 0i64;
+        while ((order == 0i64) && (i < len) && (i < name.len)) decreases (len - i) {
+            uint8:c = raw pack_byte(w, p, at + i);
+            if (c != name[i]) { order = is (c < name[i]) : -1i64 : 1i64; }
+            i = i + 1i64;
+        }
+        if (order == 0i64) { order = is (len < name.len) : -1i64 : (is (len > name.len) : 1i64 : 0i64); }
+        if (order == 0i64) { pass middle; }
+        if (order < 0i64) { low = middle + 1i64; } else { high = middle; }
+    }
+    pass -1i64;
+};
+
+#[derive(Copy)]
+pub struct:PackPart = { bool:ok; int64:from; int64:to; };
+
+// Where the asset of an entry is in the words of the pack, once it is known to be good.
+pub func:pack_get = PackPart(fixed uint32[]:w, SvgPack:p, int64:entry) never fails {
+    PackPart:none = PackPart{ ok: false, from: 0i64, to: 0i64 };
+    if ((!p.ok) || (entry < 0i64) || (entry >= p.count)) { pass none; }
+    int64:from = raw word_at(w, p.directory + (entry * ENTRY_WORDS) + 2i64);
+    int64:len = raw word_at(w, p.directory + (entry * ENTRY_WORDS) + 3i64);
+    if (!(raw in_range(from, len, 1i64, w.len))) { pass none; }
+    if (!(raw validate_svg_asset(w[from...(from + len)]))) { pass none; }
+    pass PackPart{ ok: true, from: from, to: from + len };
+};
+
+// The name of an entry, or of a variable with `variable`: its bytes go into `out`, and how many it has comes back.
+pub func:pack_name = int64(fixed uint32[]:w, SvgPack:p, int64:index, bool:variable, uint8[]:out) never fails {
+    int64:most = is (variable) : p.name_count : p.count;
+    if ((index < 0i64) || (index >= most)) { pass 0i64; }
+    int64:at = is (variable) : p.names + (index * NAME_WORDS) : p.directory + (index * ENTRY_WORDS);
+    int64:from = raw word_at(w, at);
+    int64:len = raw word_at(w, at + 1i64);
+    int64:i = 0i64;
+    while ((i < len) && (i < out.len)) decreases (len - i) { out[i] = raw pack_byte(w, p, from + i); i = i + 1i64; }
+    pass len;
+};

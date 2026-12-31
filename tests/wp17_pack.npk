@@ -1,0 +1,75 @@
+mod:wp17_pack;
+
+// What NIKOS proves of packs and assets from outside: whatever the words are, nothing that reads them can trap.
+use "../src/contracts/compiled_ir.npk".*;
+use "../src/contracts/svg_types.npk".*;
+use "../src/lower/binary_svg_cache.npk".*;
+use "../src/lower/hit_test_svg.npk".*;
+use "../src/lower/scene_emitter.npk".*;
+use "./veil.npk".*;
+
+fixed int64:WORDS = 80i64;
+
+func:any_words = NIL(uint32[]:w) never fails {
+    int64:i = 0i64;
+    while (i < w.len) decreases (w.len - i) { w[i] = ((raw veil_any(i)) & 4294967295i64) =>! uint32; i = i + 1i64; }
+    pass NIL;
+};
+
+pub func:proof_assets = int32() never fails {
+    uint32[80]:w = [];
+    drop any_words(w[0i64...WORDS]);
+    discard(raw validate_svg_asset(w[0i64...WORDS]));
+    pass 0i32;
+};
+
+pub func:proof_packs = int32() never fails {
+    uint32[80]:w = [];
+    drop any_words(w[0i64...WORDS]);
+    fixed uint32[]:pack = w[0i64...WORDS];
+    SvgPack:p = raw open_svg_pack(pack, false);
+    buffer:name = buffer_new(8i64);
+    drop veil_bytes(name[0i64...8i64]);
+    discard(raw pack_find(pack, p, name[0i64...8i64]));
+    int64:i = raw veil_any(1i64);
+    discard(raw pack_name(pack, p, i, false, name[0i64...8i64]));
+    discard(raw pack_name(pack, p, i, true, name[0i64...8i64]));
+    pass 0i32;
+};
+
+func:some_fit = SvgFit(fixed uint32[]:asset) never fails {
+    pass (raw fit_viewport(raw svg_info(asset), SvgViewport{ x: raw veil_any(1i64), y: raw veil_any(2i64), w: raw veil_any(640i64), h: raw veil_any(640i64), scale_120: raw veil_any(120i64) }));
+};
+
+pub func:proof_hits = int32() never fails {
+    uint32[80]:w = [];
+    drop any_words(w[0i64...WORDS]);
+    fixed uint32[]:asset = w[0i64...WORDS];
+    SvgFit:f = raw some_fit(asset);
+    discard(raw hit_test_svg(asset, raw veil_any(5i64), raw veil_any(6i64), f, raw veil_any(120i64)));
+    discard(raw point_in_asset(f, raw veil_any(5i64), raw veil_any(6i64)));
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) { exit (raw proof_assets()) + (raw proof_packs()) + (raw proof_hits()); };
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

@@ -1,0 +1,519 @@
+mod:asset_space;
+
+// The words of an asset while it is made: outlines go from the units of an element to whole numbers in asset space, cubic curves become quadratic ones, and what is far
+// outside of the view box is cut off there.
+use "../contracts/compiled_ir.npk".*;
+use "../contracts/svg_types.npk".*;
+use "../geom/affine.npk".*;
+use "../geom/curve_math.npk".*;
+use "../geom/fixed_math.npk".*;
+use "../geom/path_arc_parser.npk".*;
+use "../geom/viewbox_affine.npk".{ViewBox};
+
+// How the units of the root go into asset space.
+#[derive(Copy)]
+pub struct:AssetSpace = {
+    int64:shift;            // one unit is 2^shift of them
+    int64:x; int64:y;       // the corner of the view box
+    int64:w; int64:h;       // its size in asset space
+    int64:tolerance;        // half of what an outline may be off, in asset space
+    Box:guard;              // nothing is outside of it
+};
+
+pub struct:AssetBuilder = {
+    AssetSpace:space;
+    List<uint32>:nodes;
+    List<uint32>:outlines;
+    List<uint32>:strokes;
+    List<uint32>:dashes;
+    List<uint32>:gradients;
+    List<uint32>:stops;
+    List<uint32>:images;
+    List<uint8>:bytes;
+    int64:commands;         // that are left of the budget, and how much may still be read to make them
+    int64:reading;
+    int64:paths;
+    int64:nested;           // clips, layers and masks that are open
+    int64:layers;           // layers and masks among them, and the most that were
+    int64:most_layers;
+    int64:max_layers;
+    int64:flags;
+    int64:from;             // where the present outline began in `outlines`
+    Box:bounds;             // and what is around it
+    List<Point>:poly;       // a shape that has to be cut, before and behind one side
+    List<Point>:cut;
+    List<Point>:window;     // four corners, outside of which nothing is wanted, or none
+    bool:full;              // there is more than SvgBudget allows
+};
+
+pub func:asset_space = AssetSpace(ViewBox:v, int64:extent_px) never fails {
+    int64:side = raw max64(raw max64(v.w, v.h), 1i64);
+    // The larger side, with 24 fractional bits, gets 26 bits in all
+    int64:shift = 50i64 - (raw bit_length(side));
+    int64:larger = raw scaled_up(side, shift);
+    int64:reach = 15i64 * larger;
+    int64:w = raw max64(raw scaled_up(v.w, shift), 0i64);
+    int64:h = raw max64(raw scaled_up(v.h, shift), 0i64);
+    pass AssetSpace{ shift: shift, x: v.x, y: v.y, w: w, h: h, tolerance: raw max64(larger / (raw clamp64(extent_px, 1i64, 1048576i64) * 32i64), 1i64),
+                     guard: Box{ x0: 0i64 - reach, y0: 0i64 - reach, x1: w + reach, y1: h + reach } };
+};
+
+// A length of the root in asset space.
+func:scaled_up = int64(int64:v, int64:shift) pure never fails {
+    int64:down = 24i64 - shift;
+    pass (is (down > 0i64) : raw narrowed(((v => int128) + ((1i64 << (down - 1i64)) => int128)) >> (down => int128)) : raw narrowed((v => int128) << ((0i64 - down) => int128)));
+};
+
+pub func:asset_builder = AssetBuilder(AssetSpace:s, SvgBudget:b) never fails {
+    pass AssetBuilder{
+        space: s, nodes: raw list_init::<uint32>(256i64), outlines: raw list_init::<uint32>(448i64), strokes: raw list_init::<uint32>(8i64), dashes: raw list_init::<uint32>(8i64),
+        gradients: raw list_init::<uint32>(16i64), stops: raw list_init::<uint32>(16i64), images: raw list_init::<uint32>(16i64), bytes: raw list_init::<uint8>(16i64),
+        commands: b.max_contour_cmds, reading: 4i64 * b.max_contour_cmds, paths: 0i64, nested: 0i64, layers: 0i64, most_layers: 0i64, max_layers: b.max_layer_depth, flags: 0i64, from: 0i64,
+        bounds: EMPTY_BOX, poly: raw list_init::<Point>(64i64), cut: raw list_init::<Point>(64i64), window: raw list_init::<Point>(4i64), full: false };
+};
+
+// How far something may be off in the units that m maps to those of the root, so that it is within the tolerance in asset space.
+pub func:local_tolerance = int64(AssetSpace:s, Affine:m) pure never fails {
+    int64:stretch = raw most_stretch(m);
+    if (stretch <= 0i64) { pass 1i64; }
+    // tolerance / 2^shift / stretch, with 24 fractional bits. The stretch has 36
+    pass (raw max64(raw divided((s.tolerance => int128) << ((60i64 - (raw clamp64(s.shift, -10i64, 50i64))) => int128), stretch), 1i64));
+};
+
+func:placed_row = int64(int64:a, int64:x, int64:c, int64:y, int64:e, int64:origin, int64:shift) pure never fails {
+    int128:v = ((a => int128) * (x => int128)) + ((c => int128) * (y => int128)) + (((e => int128) - (origin => int128)) << 36i128);
+    int64:down = 60i64 - shift;
+    pass (raw clamp64(raw narrowed((v + (1i128 << ((down - 1i64) => int128))) >> (down => int128)), -1125899906842624i64, 1125899906842624i64));
+};
+
+// Where a point goes in asset space. No farther than 2^50.
+pub func:to_asset = Point(AssetSpace:s, Affine:m, int64:x, int64:y) pure never fails {
+    pass Point{ x: raw placed_row(m.a, x, m.c, y, m.e, s.x, s.shift), y: raw placed_row(m.b, x, m.d, y, m.f, s.y, s.shift) };
+};
+
+// The same for a direction: how far the point (x, y) goes from (0, 0).
+pub func:way_to_asset = Point(AssetSpace:s, Affine:m, int64:x, int64:y) pure never fails {
+    pass Point{ x: raw placed_row(m.a, x, m.c, y, 0i64, 0i64, s.shift), y: raw placed_row(m.b, x, m.d, y, 0i64, 0i64, s.shift) };
+};
+
+func:word = uint32(int64:v) pure never fails { pass (v & 4294967295i64) =>! uint32; };
+
+// Takes n commands from the budget.
+func:spend_commands = bool(AssetBuilder->:a, int64:n) never fails {
+    a.commands = a.commands - n;
+    if (a.commands < 0i64) { a.full = true; }
+    pass (!a.full);
+};
+
+pub func:begin_outline = NIL(AssetBuilder->:a) never fails {
+    a.from = a.outlines.count;
+    a.bounds = EMPTY_BOX;
+    pass NIL;
+};
+
+func:put_command = NIL(AssetBuilder->:a, int64:command, int64:x, int64:y) never fails {
+    if (!(raw spend_commands(a, 1i64))) { pass NIL; }
+    drop list_push(@a.outlines, raw word(command));
+    if (command == CMD_CLOSE) { pass NIL; }
+    drop list_push(@a.outlines, raw word(x));
+    drop list_push(@a.outlines, raw word(y));
+    a.bounds = raw with_point(a.bounds, x, y);
+    pass NIL;
+};
+
+func:put_quad = NIL(AssetBuilder->:a, int64:hx, int64:hy, int64:x, int64:y) never fails {
+    if (!(raw spend_commands(a, 1i64))) { pass NIL; }
+    drop list_push(@a.outlines, raw word(CMD_QUAD));
+    drop list_push(@a.outlines, raw word(hx));
+    drop list_push(@a.outlines, raw word(hy));
+    drop list_push(@a.outlines, raw word(x));
+    drop list_push(@a.outlines, raw word(y));
+    a.bounds = raw with_point(raw with_point(a.bounds, hx, hy), x, y);
+    pass NIL;
+};
+
+func:is_inside = bool(Box:b, int64:x, int64:y) pure never fails { pass ((x >= b.x0) && (x <= b.x1) && (y >= b.y0) && (y <= b.y1)); };
+
+// A shape while it goes into the builder: where it began, where it is, and whether it has to be cut.
+#[derive(Copy)]
+struct:Shape = {
+    bool:open; bool:cut; int64:sx; int64:sy; int64:x; int64:y;
+    int64:first;            // its first word, and what was around everything before it
+    Box:before;
+    int64:parts;            // lines, and curves count twice: below 2 there is nothing inside of it
+};
+
+// The number of quadratic curves for a cubic one: the smallest n for which sqrt(3) / 36 |P3 - 3 P2 + 3 P1 - P0| / n^3 is no more than the tolerance.
+func:quads_for = int64(Curve:c, int64:tolerance) pure never fails {
+    int64:dx = raw abs64(c.cx - (3i64 * (c.bx - c.ax)));
+    int64:dy = raw abs64(c.cy - (3i64 * (c.by - c.ay)));
+    // In units of the curve, which has 2^up of them for one of asset space, and 64 times as fine. 0.0482 = 3159 / 65536
+    int64:d = ((raw length_floor(dx, dy)) >> 10i64) * 3159i64;
+    int64:up = c.up + 6i64;
+    int64:allowed = is (up >= 0i64) : (raw min64(tolerance, 4194304i64)) << (raw min64(up, 40i64)) : tolerance >> (raw min64(0i64 - up, 62i64));
+    if (allowed <= 0i64) { pass 1024i64; }
+    int64:ratio = d / allowed;
+    int64:n = 1i64;
+    while ((n * n * n < ratio + 1i64) && (n < 1024i64)) decreases (1024i64 - n) { n = n + 1i64; }
+    pass n;
+};
+
+// One curve or line from where the shape is, with all points in asset space.
+func:add_curve = NIL(AssetBuilder->:a, Shape->:s, PathCmd:c, int64:tolerance) never fails {
+    if (c.verb == PathVerb.Line) {
+        if ((c.x == s.x) && (c.y == s.y)) { pass NIL; }
+        if (s.cut) { drop list_push(@a.poly, Point{ x: c.x, y: c.y }); } else { drop put_command(a, CMD_LINE, c.x, c.y); }
+        s.x = c.x;
+        s.y = c.y;
+        s.parts = s.parts + 1i64;
+        pass NIL;
+    }
+    s.parts = s.parts + 2i64;
+    Curve:v = raw curve_of(s.x, s.y, c);
+    if (s.cut) {
+        // Lines: they are off by an eighth of the second derivative over n^2, which is 6 or 2 times the largest second difference of the points
+        int64:bend = (raw abs64(v.cx - (2i64 * v.ax))) + (raw abs64(v.cy - (2i64 * v.ay)));
+        if (v.degree == 3i64) {
+            int64:first = (raw abs64(v.bx - (2i64 * v.ax))) + (raw abs64(v.by - (2i64 * v.ay)));
+            bend = 3i64 * (raw max64(first, (raw abs64(v.cx - (2i64 * v.bx) + v.ax)) + (raw abs64(v.cy - (2i64 * v.by) + v.ay))));
+        }
+        bend = bend >> 2i64;
+        int64:off = is (v.up >= 0i64) : bend >> v.up : bend << (raw min64(0i64 - v.up, 24i64));
+        int64:n = raw clamp64(1i64 + (raw isqrt_floor(off / (raw max64(tolerance, 1i64)))), 1i64, 512i64);
+        if (!(raw spend_commands(a, n))) { pass NIL; }
+        int64:i = 1i64;
+        while (i <= n) decreases (n - i) {
+            CurveAt:p = raw curve_at(v, (i * T_ONE) / n);
+            drop list_push(@a.poly, Point{ x: p.x, y: p.y });
+            i = i + 1i64;
+        }
+    }
+    else if (v.degree == 2i64) { drop put_quad(a, c.x1, c.y1, c.x, c.y); }
+    else {
+        int64:n = raw quads_for(v, tolerance);
+        int64:t = 0i64;
+        CurveAt:p = raw curve_at(v, 0i64);
+        int64:i = 1i64;
+        while (i <= n) decreases (n - i) {
+            int64:next = (i * T_ONE) / n;
+            CurveAt:q = raw curve_at(v, next);
+            // Half of the sum of both ends and a quarter of the difference of their derivatives, which are in units of the curve
+            int64:qx = raw mul_shift_round(p.dx - q.dx, next - t, 32i64);
+            int64:qy = raw mul_shift_round(p.dy - q.dy, next - t, 32i64);
+            int64:hx = ((p.x + q.x) >> 1i64) + (is (v.up >= 0i64) : qx >> v.up : qx << (raw min64(0i64 - v.up, 34i64)));
+            int64:hy = ((p.y + q.y) >> 1i64) + (is (v.up >= 0i64) : qy >> v.up : qy << (raw min64(0i64 - v.up, 34i64)));
+            drop put_quad(a, hx, hy, q.x, q.y);
+            p = q;
+            t = next;
+            i = i + 1i64;
+        }
+    }
+    s.x = c.x;
+    s.y = c.y;
+    pass NIL;
+};
+
+// How far p is on the inner side of the line from a to b, times something that is the same for all points.
+func:inward = int128(Point:p, Point:a, Point:b) pure never fails {
+    pass (((b.x - a.x) => int128) * ((p.y - a.y) => int128)) - (((b.y - a.y) => int128) * ((p.x - a.x) => int128));
+};
+
+// Where the way from p to q crosses the line, when they are dp and dq inward and one of these is negative.
+func:crossing = Point(Point:p, Point:q, int128:dp, int128:dq) pure never fails {
+    int128:whole = dp - dq;
+    int128:part = dp;
+    if (whole < 0i128) {
+        whole = 0i128 - whole;
+        part = 0i128 - part;
+    }
+    int64:less = 0i64;
+    while ((whole >= 4611686018427387904i128) && (less < 64i64)) decreases (64i64 - less) {
+        whole = whole >> 1i128;
+        part = part >> 1i128;
+        less = less + 1i64;
+    }
+    int64:n = raw narrowed(part);
+    int64:m = raw narrowed(whole);
+    pass Point{ x: p.x + (raw mul_div_round(q.x - p.x, n, m)), y: p.y + (raw mul_div_round(q.y - p.y, n, m)) };
+};
+
+// Cuts off what of a.poly is on the outer side of the line from p0 to p1.
+func:cut_side = NIL(AssetBuilder->:a, Point:p0, Point:p1) never fails {
+    int64:n = a.poly.count;
+    drop list_clear(@a.cut);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        Point:p = a.poly[is (i == 0i64) : n - 1i64 : i - 1i64];
+        Point:q = a.poly[i];
+        int128:dp = raw inward(p, p0, p1);
+        int128:dq = raw inward(q, p0, p1);
+        if ((dp >= 0i128) != (dq >= 0i128)) { drop list_push(@a.cut, raw crossing(p, q, dp, dq)); }
+        if (dq >= 0i128) { drop list_push(@a.cut, q); }
+        i = i + 1i64;
+    }
+    drop list_clear(@a.poly);
+    n = a.cut.count;
+    i = 0i64;
+    while (i < n) decreases (n - i) { drop list_push(@a.poly, a.cut[i]); i = i + 1i64; }
+    pass NIL;
+};
+
+// Cuts a.poly at the sides of the window, if there is one, and at those of the guard box, and writes what is left as an outline.
+func:put_cut_shape = NIL(AssetBuilder->:a) never fails {
+    int64:i = 0i64;
+    while (i < a.window.count) decreases (a.window.count - i) {
+        Point:p0 = a.window[i];
+        Point:p1 = a.window[(i + 1i64) & 3i64];
+        drop cut_side(a, p0, p1);
+        i = i + 1i64;
+    }
+    Box:g = a.space.guard;
+    drop cut_side(a, Point{ x: g.x0, y: g.y0 }, Point{ x: g.x1, y: g.y0 });
+    drop cut_side(a, Point{ x: g.x1, y: g.y0 }, Point{ x: g.x1, y: g.y1 });
+    drop cut_side(a, Point{ x: g.x1, y: g.y1 }, Point{ x: g.x0, y: g.y1 });
+    drop cut_side(a, Point{ x: g.x0, y: g.y1 }, Point{ x: g.x0, y: g.y0 });
+    int64:n = a.poly.count;
+    i = 0i64;
+    while ((i < n) && (n > 2i64)) decreases (n - i) {
+        // Cutting may round to just outside
+        drop put_command(a, is (i == 0i64) : CMD_MOVE : CMD_LINE, raw clamp64(a.poly[i].x, g.x0, g.x1), raw clamp64(a.poly[i].y, g.y0, g.y1));
+        i = i + 1i64;
+    }
+    if (n > 2i64) { drop put_command(a, CMD_CLOSE, 0i64, 0i64); }
+    drop list_clear(@a.poly);
+    pass NIL;
+};
+
+// What is added from now on is cut at the sides of the box b, whose units m maps to those of the root, until clear_window.
+pub func:set_window = NIL(AssetBuilder->:a, Affine:m, Box:b) never fails {
+    drop list_clear(@a.window);
+    // Always the same way round, also when m turns things over
+    bool:over = ((((m.a => int128) * (m.d => int128)) - ((m.b => int128) * (m.c => int128))) < 0i128);
+    drop list_push(@a.window, raw to_asset(a.space, m, b.x0, b.y0));
+    drop list_push(@a.window, is (over) : raw to_asset(a.space, m, b.x0, b.y1) : raw to_asset(a.space, m, b.x1, b.y0));
+    drop list_push(@a.window, raw to_asset(a.space, m, b.x1, b.y1));
+    drop list_push(@a.window, is (over) : raw to_asset(a.space, m, b.x1, b.y0) : raw to_asset(a.space, m, b.x0, b.y1));
+    pass NIL;
+};
+pub func:clear_window = NIL(AssetBuilder->:a) never fails { drop list_clear(@a.window); pass NIL; };
+
+// Whether a point is where nothing has to be cut.
+func:stays = bool(AssetBuilder->:a, Point:q) never fails {
+    if (!(raw is_inside(a.space.guard, q.x, q.y))) { pass false; }
+    int64:i = 0i64;
+    while (i < a.window.count) decreases (a.window.count - i) {
+        if ((raw inward(q, a.window[i], a.window[(i + 1i64) & 3i64])) < 0i128) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+func:begin_shape = Shape(AssetBuilder->:a, int64:x, int64:y, bool:cut) never fails {
+    Shape:s = Shape{ open: true, cut: cut, sx: x, sy: y, x: x, y: y, first: a.outlines.count, before: a.bounds, parts: 0i64 };
+    if (cut) { drop list_push(@a.poly, Point{ x: x, y: y }); } else { drop put_command(a, CMD_MOVE, x, y); }
+    pass s;
+};
+
+// Ends a shape. Lines that are stroked later stay open unless they were closed.
+func:end_shape = NIL(AssetBuilder->:a, Shape:s, bool:close) never fails {
+    if (!s.open) { pass NIL; }
+    if (s.cut) { drop put_cut_shape(a); }
+    else if (close && (s.parts < 2i64)) {
+        // A point or a line has nothing inside
+        while (a.outlines.count > s.first) decreases (a.outlines.count - s.first) { discard(raw list_pop(@a.outlines)); }
+        a.bounds = s.before;
+    }
+    else if (close) { drop put_command(a, CMD_CLOSE, 0i64, 0i64); }
+    pass NIL;
+};
+
+// Whether no point of the shape is cut off that begins at `start` and goes on with path[from...], up to where the next one begins, or `to`.
+func:all_inside = bool(AssetBuilder->:a, List<PathCmd>->:p, int64:from, int64:to, Affine:m, Point:start) never fails {
+    if (!(raw stays(a, start))) { pass false; }
+    int64:i = from;
+    while (i < to) decreases (to - i) {
+        PathCmd:c = (<-p)[i];
+        if ((c.verb == PathVerb.Move) || (c.verb == PathVerb.Close)) { break; }
+        Point:q = raw to_asset(a.space, m, c.x, c.y);
+        if (!(raw stays(a, q))) { pass false; }
+        if ((c.verb == PathVerb.Cubic) || (c.verb == PathVerb.Quad)) {
+            q = raw to_asset(a.space, m, c.x1, c.y1);
+            if (!(raw stays(a, q))) { pass false; }
+        }
+        if (c.verb == PathVerb.Cubic) {
+            q = raw to_asset(a.space, m, c.x2, c.y2);
+            if (!(raw stays(a, q))) { pass false; }
+        }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+// The same for one shape of an outline of int64 numbers (stroke_dash_expand), whose CMD_MOVE is at `from`.
+func:numbers_inside = bool(AssetBuilder->:a, List<int64>->:p, int64:from, int64:to, Affine:m) never fails {
+    int64:i = from;
+    while (i < to) decreases (to - i) {
+        int64:k = (<-p)[i];
+        if (k == CMD_CLOSE) { break; }
+        int64:n = is (k == CMD_QUAD) : 2i64 : 1i64;
+        int64:j = 0i64;
+        while (j < n) decreases (n - j) {
+            Point:q = raw to_asset(a.space, m, (<-p)[i + 1i64 + (2i64 * j)], (<-p)[i + 2i64 + (2i64 * j)]);
+            if (!(raw stays(a, q))) { pass false; }
+            j = j + 1i64;
+        }
+        i = i + 1i64 + (2i64 * n);
+    }
+    pass true;
+};
+
+// Puts the shapes path[from...to] behind the present outline. Each is closed, unless `lines` is true. Arcs must have been replaced by curves.
+pub func:add_path = NIL(AssetBuilder->:a, List<PathCmd>->:p, int64:from, int64:to, Affine:m, bool:lines) never fails {
+    a.reading = a.reading - (to - from);
+    if (a.reading < 0i64) { a.full = true; }
+    if (a.full) { pass NIL; }
+    AssetSpace:s = a.space;
+    Shape:h = Shape{ open: false, cut: false, sx: 0i64, sy: 0i64, x: 0i64, y: 0i64, first: 0i64, before: EMPTY_BOX, parts: 0i64 };
+    Point:start = Point{ x: 0i64, y: 0i64 };
+    int64:i = from;
+    while ((i < to) && (!a.full)) decreases (to - i) {
+        PathCmd:c = (<-p)[i];
+        Point:q = raw to_asset(s, m, c.x, c.y);
+        if (lines) { q = raw held(s, q); }
+        if (c.verb == PathVerb.Move) {
+            drop end_shape(a, h, !lines);
+            h.open = false;
+            start = q;
+        }
+        else if (c.verb == PathVerb.Close) {
+            if (lines) { h.parts = 2i64; }
+            drop end_shape(a, h, true);
+            h.open = false;
+        }
+        else {
+            if (!h.open) { h = raw begin_shape(a, start.x, start.y, (!lines) && (!(raw all_inside(a, p, i, to, m, start)))); }
+            PathCmd:d = raw line_to(q.x, q.y);
+            d.verb = c.verb;
+            if (c.verb != PathVerb.Line) {
+                Point:u = raw to_asset(s, m, c.x1, c.y1);
+                Point:v = raw to_asset(s, m, c.x2, c.y2);
+                if (lines) {
+                    u = raw held(s, u);
+                    v = raw held(s, v);
+                }
+                d.x1 = u.x;
+                d.y1 = u.y;
+                d.x2 = v.x;
+                d.y2 = v.y;
+            }
+            drop add_curve(a, @h, d, s.tolerance);
+        }
+        i = i + 1i64;
+    }
+    drop end_shape(a, h, !lines);
+    pass NIL;
+};
+
+// The nearest point in the guard box. Only for lines that are stroked later, which can't be cut.
+func:held = Point(AssetSpace:s, Point:q) pure never fails {
+    pass Point{ x: raw clamp64(q.x, s.guard.x0, s.guard.x1), y: raw clamp64(q.y, s.guard.y0, s.guard.y1) };
+};
+
+// The same for the outline of a stroke, whose numbers are p[from...to].
+pub func:add_numbers = NIL(AssetBuilder->:a, List<int64>->:p, int64:from, int64:to, Affine:m) never fails {
+    if (a.full) { pass NIL; }
+    AssetSpace:s = a.space;
+    Shape:h = Shape{ open: false, cut: false, sx: 0i64, sy: 0i64, x: 0i64, y: 0i64, first: 0i64, before: EMPTY_BOX, parts: 0i64 };
+    int64:i = from;
+    while ((i < to) && (!a.full)) decreases (to - i) {
+        int64:k = (<-p)[i];
+        if (k == CMD_CLOSE) {
+            drop end_shape(a, h, true);
+            h.open = false;
+            i = i + 1i64;
+        } else {
+            Point:q = raw to_asset(s, m, (<-p)[i + 1i64], (<-p)[i + 2i64]);
+            if (k == CMD_MOVE) {
+                h = raw begin_shape(a, q.x, q.y, !(raw numbers_inside(a, p, i, to, m)));
+                i = i + 3i64;
+            }
+            else if (k == CMD_LINE) {
+                drop add_curve(a, @h, raw line_to(q.x, q.y), s.tolerance);
+                i = i + 3i64;
+            }
+            else {
+                Point:r = raw to_asset(s, m, (<-p)[i + 3i64], (<-p)[i + 4i64]);
+                PathCmd:d = raw line_to(r.x, r.y);
+                d.verb = PathVerb.Quad;
+                d.x1 = q.x;
+                d.y1 = q.y;
+                drop add_curve(a, @h, d, s.tolerance);
+                i = i + 5i64;
+            }
+        }
+    }
+    pass NIL;
+};
+
+// --- Nodes
+
+pub fixed SvgDrawNode:PLAIN_NODE = SvgDrawNode{
+    kind: SvgNodeKind.Path, even_odd: false, luminance: false, linear: false, paint_kind: SvgPaintKind.Slot, paint: 0i64, alpha: 65536i64, from: 0i64, count: 0i64,
+    bounds: Box{ x0: 0i64, y0: 0i64, x1: 0i64, y1: 0i64 }, path: 0i64, stroke: -1i64, id_from: 0i64, id_len: 0i64 };
+
+pub func:put_node = int64(AssetBuilder->:a, SvgDrawNode:n) never fails {
+    int64:place = a.nodes.count / NODE_WORDS;
+    if (!(raw spend_commands(a, 1i64))) { pass place; }
+    pick (n.kind) {
+        (SvgNodeKind.ClipRect, SvgNodeKind.ClipPath, SvgNodeKind.Layer, SvgNodeKind.Mask) { a.nested = a.nested + 1i64; },
+        (SvgNodeKind.PopClip, SvgNodeKind.PopLayer, SvgNodeKind.EndMask) { a.nested = a.nested - 1i64; },
+        (*) { }
+    }
+    // validate_svg_asset has room for so many
+    if (a.nested > MOST_NESTED) { a.full = true; }
+    int64:head = (n.kind =>! int64) | (is (n.even_odd) : 16i64 : 0i64) | (is (n.luminance) : 32i64 : 0i64) | (is (n.paint_kind == SvgPaintKind.Gradient) : 64i64 : 0i64)
+                 | (is (n.linear) : 128i64 : 0i64) | (n.path << 8i64);
+    drop list_push(@a.nodes, raw word(head));
+    drop list_push(@a.nodes, raw word(n.from));
+    drop list_push(@a.nodes, raw word(n.count));
+    drop list_push(@a.nodes, raw word(n.paint));
+    drop list_push(@a.nodes, raw word(n.alpha));
+    drop list_push(@a.nodes, raw word(n.bounds.x0));
+    drop list_push(@a.nodes, raw word(n.bounds.y0));
+    drop list_push(@a.nodes, raw word(n.bounds.x1));
+    drop list_push(@a.nodes, raw word(n.bounds.y1));
+    drop list_push(@a.nodes, raw word(n.stroke));
+    drop list_push(@a.nodes, raw word(n.id_from));
+    drop list_push(@a.nodes, raw word(n.id_len));
+    pass place;
+};
+
+// The node for the outline since begin_outline, of any kind that has one. Nothing for an empty outline: false.
+pub func:put_outline_node = bool(AssetBuilder->:a, SvgDrawNode:n) never fails {
+    if (a.outlines.count == a.from) { pass false; }
+    SvgDrawNode:m = n;
+    m.from = a.from;
+    m.count = a.outlines.count - a.from;
+    m.bounds = a.bounds;
+    m.path = a.paths;
+    a.paths = a.paths + 1i64;
+    if (a.paths >= 16777216i64) { a.full = true; }
+    discard(raw put_node(a, m));
+    pass (!a.full);
+};
+
+// Opens a layer or mask, and says where its node is.
+pub func:put_layer = int64(AssetBuilder->:a, SvgDrawNode:n) never fails {
+    a.layers = a.layers + 1i64;
+    a.most_layers = raw max64(a.most_layers, a.layers);
+    if (a.layers > a.max_layers) { a.full = true; }
+    pass (raw put_node(a, n));
+};
+
+pub func:put_simple_node = NIL(AssetBuilder->:a, SvgNodeKind:kind) never fails {
+    SvgDrawNode:n = PLAIN_NODE;
+    n.kind = kind;
+    if ((kind == SvgNodeKind.PopLayer) || (kind == SvgNodeKind.EndMask)) { a.layers = a.layers - 1i64; }
+    discard(raw put_node(a, n));
+    pass NIL;
+};
