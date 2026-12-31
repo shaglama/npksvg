@@ -1,0 +1,658 @@
+mod:stroke_dash_expand;
+
+// Lines with a width as closed outlines, which are filled by the nonzero rule: two borders beside the middle of the line, joined at its corners, with a cap at both ends, for
+// each dash alone. The borders are measured while they are made, so that they are never farther from where they belong than is allowed.
+//
+// A path is a row of numbers: CMD_* and the points of the command. Everything goes into rows of the caller, and nothing is allocated.
+use "../contracts/compiled_ir.npk".{CMD_MOVE, CMD_LINE, CMD_QUAD, CMD_CLOSE, LineCap, LineJoin};
+use "../contracts/svg_types.npk".*;
+use "./curve_math.npk".*;
+use "./dash_stepper.npk".*;
+use "./fixed_math.npk".*;
+use "./path_arc_parser.npk".{PathCmd, PathVerb};
+
+pub fixed int64:CMD_CUBIC = 4i64;       // only in what is stroked: two handles and the end
+
+// How many numbers belong to a command, itself among them.
+pub func:command_size = int64(int64:command) pure never fails {
+    pick (command) {
+        (CMD_MOVE, CMD_LINE) { pass 3i64; },
+        (CMD_QUAD) { pass 5i64; },
+        (CMD_CUBIC) { pass 7i64; },
+        (*) { pass 1i64; }
+    }
+};
+
+#[derive(Copy)]
+pub struct:StrokeStyle = {
+    int64:half;                 // of the width
+    LineCap:cap;
+    LineJoin:join;
+    int64:miter;                // with 16 fractional bits
+    int64:dash_offset;
+    int64:path_length;          // how long the whole path is said to be, or 0
+    int64:tolerance;
+};
+
+// A line while it is being drawn. The left border is written to the front of the row and the right one to its end, from there forward, so that it lies there from its last point
+// to its first.
+struct:Pen = {
+    int64:front;
+    int64:back;
+    int64:steps;                // that are left
+    bool:full;                  // the row is, or there were too many steps
+    int64:half;
+    LineCap:cap;
+    LineJoin:join;
+    int64:miter;
+    int64:tolerance;
+    bool:down;                  // it has begun a line
+    int64:x; int64:y;           // where it is
+    Point:way;                  // and which way it goes
+    int64:start_x; int64:start_y;
+    Point:start_way;
+    int64:rx; int64:ry;         // the end of the right border
+    // The dash in which a closed shape begins is drawn last, so that it goes on from the one that ends there
+    bool:hold;                  // nothing is drawn until it is over
+    bool:once;                  // only it is drawn,
+    bool:over;                  // and it is
+};
+
+func:enough = bool(Pen->:p, int64:n) never fails {
+    if (p.back - p.front < n) { p.full = true; }
+    pass (!p.full);
+};
+
+func:front_point = NIL(Pen->:p, int64[]:out, int64:command, int64:x, int64:y) never fails {
+    if (!(raw enough(p, 3i64))) { pass NIL; }
+    out[p.front] = command;
+    out[p.front + 1i64] = x;
+    out[p.front + 2i64] = y;
+    p.front = p.front + 3i64;
+    pass NIL;
+};
+
+func:front_quad = NIL(Pen->:p, int64[]:out, int64:hx, int64:hy, int64:x, int64:y) never fails {
+    if (!(raw enough(p, 5i64))) { pass NIL; }
+    out[p.front] = CMD_QUAD;
+    out[p.front + 1i64] = hx;
+    out[p.front + 2i64] = hy;
+    out[p.front + 3i64] = x;
+    out[p.front + 4i64] = y;
+    p.front = p.front + 5i64;
+    pass NIL;
+};
+
+func:front_close = NIL(Pen->:p, int64[]:out) never fails {
+    if (!(raw enough(p, 1i64))) { pass NIL; }
+    out[p.front] = CMD_CLOSE;
+    p.front = p.front + 1i64;
+    pass NIL;
+};
+
+// The right border goes on to (x, y). Read from its end, that is a line to where it was.
+func:back_line = NIL(Pen->:p, int64[]:out, int64:x, int64:y) never fails {
+    if ((x == p.rx) && (y == p.ry)) { pass NIL; }
+    if (!(raw enough(p, 3i64))) { pass NIL; }
+    p.back = p.back - 3i64;
+    out[p.back] = CMD_LINE;
+    out[p.back + 1i64] = p.rx;
+    out[p.back + 2i64] = p.ry;
+    p.rx = x;
+    p.ry = y;
+    pass NIL;
+};
+
+func:back_quad = NIL(Pen->:p, int64[]:out, int64:hx, int64:hy, int64:x, int64:y) never fails {
+    if (!(raw enough(p, 5i64))) { pass NIL; }
+    p.back = p.back - 5i64;
+    out[p.back] = CMD_QUAD;
+    out[p.back + 1i64] = hx;
+    out[p.back + 2i64] = hy;
+    out[p.back + 3i64] = p.rx;
+    out[p.back + 4i64] = p.ry;
+    p.rx = x;
+    p.ry = y;
+    pass NIL;
+};
+
+func:side_line = NIL(Pen->:p, int64[]:out, bool:left, int64:x, int64:y) never fails {
+    if (left) { drop front_point(p, out, CMD_LINE, x, y); } else { drop back_line(p, out, x, y); }
+    pass NIL;
+};
+
+func:times = int64(int64:length, int64:q30) pure never fails { pass (raw mul_shift_round(length, q30, 30i64)); };
+
+func:cross = int64(Point:a, Point:b) pure never fails { pass ((a.x * b.y) - (a.y * b.x)) >> 30i64; };
+func:dot = int64(Point:a, Point:b) pure never fails { pass ((a.x * b.x) + (a.y * b.y)) >> 30i64; };
+
+// A part of the circle around (cx, cy): from the direction `from` on by `angle`, a part of a turn, to the point (x, y).
+func:arc = NIL(Pen->:p, int64[]:out, bool:left, int64:cx, int64:cy, Point:from, int64:angle, int64:x, int64:y) never fails {
+    // A quadratic curve for a quarter is off by a 21st of the radius, and half of it by a 16th of that
+    int64:pieces = ((raw abs64(angle)) + QUARTER_TURN - 1i64) >> 58i64;
+    if (pieces < 1i64) { pieces = 1i64; }
+    int64:off = p.half / 21i64;
+    int64:times_two = 0i64;
+    while ((off > p.tolerance) && (times_two < 7i64)) decreases (7i64 - times_two) {
+        off = off >> 4i64;
+        pieces = pieces * 2i64;
+        times_two = times_two + 1i64;
+    }
+    int64:step = angle / pieces;
+    int64:rest = 1073741824i64 + (raw cordic_sin_cos_q30(step)).cos;
+    if (rest <= 0i64) { pass NIL; }
+    Point:u = from;
+    int64:i = 1i64;
+    while (i <= pieces) decreases (pieces - i) {
+        SinCos:t = raw cordic_sin_cos_q30(step * i);
+        Point:v = Point{ x: ((from.x * t.cos) - (from.y * t.sin)) >> 30i64, y: ((from.x * t.sin) + (from.y * t.cos)) >> 30i64 };
+        // The handle is where the tangents meet: (u + v) / (1 + u v)
+        int64:hx = cx + (raw mul_div_round(p.half, u.x + v.x, rest));
+        int64:hy = cy + (raw mul_div_round(p.half, u.y + v.y, rest));
+        int64:qx = is (i == pieces) : x : cx + (raw times(p.half, v.x));
+        int64:qy = is (i == pieces) : y : cy + (raw times(p.half, v.y));
+        if (left) { drop front_quad(p, out, hx, hy, qx, qy); } else { drop back_quad(p, out, hx, hy, qx, qy); }
+        u = v;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+fixed int64:STRAIGHT = 1024i64;         // the sine of a corner that is none
+
+// Turns the pen to a direction. If it is in the middle of a line, that is a corner.
+func:turn = NIL(Pen->:p, int64[]:out, Point:d, LineJoin:join) never fails {
+    int64:nx = raw times(p.half, 0i64 - d.y);       // to the left border
+    int64:ny = raw times(p.half, d.x);
+    if (!p.down) {
+        p.down = true;
+        p.way = d;
+        p.start_x = p.x;
+        p.start_y = p.y;
+        p.start_way = d;
+        drop front_point(p, out, CMD_MOVE, p.x + nx, p.y + ny);
+        p.rx = p.x - nx;
+        p.ry = p.y - ny;
+        pass NIL;
+    }
+    if ((d.x == p.way.x) && (d.y == p.way.y)) { pass NIL; }
+    Point:w = p.way;
+    int64:sine = raw cross(w, d);
+    int64:cosine = raw dot(w, d);
+    p.way = d;
+    if (((raw abs64(sine)) < STRAIGHT) && (cosine > 0i64)) {
+        drop front_point(p, out, CMD_LINE, p.x + nx, p.y + ny);
+        drop back_line(p, out, p.x - nx, p.y - ny);
+        pass NIL;
+    }
+    // The outer border is on the other side of where it turns to. The inner one goes through the corner itself
+    bool:left = (sine <= 0i64);
+    int64:sign = is (left) : 1i64 : -1i64;
+    int64:ox = p.x + (sign * nx);
+    int64:oy = p.y + (sign * ny);
+    drop side_line(p, out, !left, p.x, p.y);
+    drop side_line(p, out, !left, p.x - (sign * nx), p.y - (sign * ny));
+    if (join == LineJoin.Round) {
+        drop arc(p, out, left, p.x, p.y, Point{ x: 0i64 - (sign * w.y), y: sign * w.x }, raw cordic_atan2(is (sine == 0i64) : -1i64 : sine, cosine), ox, oy);
+        pass NIL;
+    }
+    int64:spread = Q30 + cosine;                    // 2 cos^2 of half of the angle by which it turns
+    if ((join != LineJoin.Bevel) && (spread > 0i64)) {
+        // The point of a corner is 1 / cos of that angle times as far away as the border: that squared is 2 / spread
+        int128:reach = ((p.miter => int128) * (p.miter => int128)) * (spread => int128);        // 62 fractional bits
+        int64:mx = 0i64 - (sign * (w.y + d.y));
+        int64:my = sign * (w.x + d.x);
+        if (reach >> 1i128 >= 4611686018427387904i128) {
+            drop side_line(p, out, left, p.x + (raw mul_div_round(p.half, mx, spread)), p.y + (raw mul_div_round(p.half, my, spread)));
+        }
+        else if (join == LineJoin.MiterClip) { drop clipped_corner(p, out, left, w, d, sign, Point{ x: mx, y: my }, spread); }
+    }
+    else if (join == LineJoin.MiterClip) { drop clipped_corner(p, out, left, w, d, sign, Point{ x: w.x, y: w.y }, 0i64); }
+    drop side_line(p, out, left, ox, oy);
+    pass NIL;
+};
+
+// A corner whose point is cut off where it is `miter` times half of the width away: two points on the borders. `toward` goes to the point, with a length whose square is 2 spread.
+func:clipped_corner = NIL(Pen->:p, int64[]:out, bool:left, Point:w, Point:d, int64:sign, Point:toward, int64:spread) never fails {
+    Point:m = raw unit_vector(toward.x, toward.y);
+    // From the old border on in its direction until the distance along m is reached: the border is already cos away, and each step along it brings sin
+    int64:cosine = is (spread == 0i64) : 0i64 : raw dot(Point{ x: 0i64 - (sign * w.y), y: sign * w.x }, m);
+    int64:sine = is (spread == 0i64) : Q30 : raw dot(w, m);
+    if (sine <= 0i64) { pass NIL; }
+    int64:along = raw mul_div_round(p.half, (p.miter << 14i64) - cosine, sine);
+    if (along <= 0i64) { pass NIL; }
+    int64:ax = p.x + (raw times(p.half, 0i64 - (sign * w.y)));
+    int64:ay = p.y + (raw times(p.half, sign * w.x));
+    int64:bx = p.x + (raw times(p.half, 0i64 - (sign * d.y)));
+    int64:by = p.y + (raw times(p.half, sign * d.x));
+    drop side_line(p, out, left, ax + (raw times(along, w.x)), ay + (raw times(along, w.y)));
+    drop side_line(p, out, left, bx - (raw times(along, d.x)), by - (raw times(along, d.y)));
+    pass NIL;
+};
+
+// A cap at (x, y), for a line that comes there in the direction d: from its left border to the point (rx, ry) on its right one.
+func:put_cap = NIL(Pen->:p, int64[]:out, int64:x, int64:y, Point:d, int64:rx, int64:ry) never fails {
+    if (p.cap == LineCap.Round) {
+        drop arc(p, out, true, x, y, Point{ x: 0i64 - d.y, y: d.x }, 0i64 - HALF_TURN, rx, ry);
+        pass NIL;
+    }
+    if (p.cap == LineCap.Square) {
+        int64:dx = raw times(p.half, d.x);
+        int64:dy = raw times(p.half, d.y);
+        drop front_point(p, out, CMD_LINE, x + dx - dy, y + dy + dx);
+        drop front_point(p, out, CMD_LINE, x + dx + dy, y + dy - dx);
+    }
+    drop front_point(p, out, CMD_LINE, rx, ry);
+    pass NIL;
+};
+
+// Puts the right border, which lies at the end of the row, behind the left one.
+func:join_borders = NIL(Pen->:p, int64[]:out) never fails {
+    int64:i = p.back;
+    while ((i < out.len) && (p.front < i)) decreases (out.len - i) {
+        out[p.front] = out[i];
+        p.front = p.front + 1i64;
+        i = i + 1i64;
+    }
+    if (i < out.len) {
+        // There was no room between them, so they are already in their places
+        p.front = out.len;
+    }
+    p.back = out.len;
+    pass NIL;
+};
+
+func:lift = NIL(Pen->:p, int64[]:out, bool:closed) never fails {
+    if (!p.down) { pass NIL; }
+    p.down = false;
+    if (closed) {
+        p.x = p.start_x;
+        p.y = p.start_y;
+        p.down = true;
+        drop turn(p, out, p.start_way, p.join);
+        p.down = false;
+        drop front_close(p, out);
+        drop front_point(p, out, CMD_MOVE, p.rx, p.ry);
+        drop join_borders(p, out);
+        drop front_close(p, out);
+        pass NIL;
+    }
+    drop put_cap(p, out, p.x, p.y, p.way, p.rx, p.ry);
+    drop join_borders(p, out);
+    Point:back = Point{ x: 0i64 - p.start_way.x, y: 0i64 - p.start_way.y };
+    int64:nx = raw times(p.half, 0i64 - p.start_way.y);
+    int64:ny = raw times(p.half, p.start_way.x);
+    drop put_cap(p, out, p.start_x, p.start_y, back, p.start_x + nx, p.start_y + ny);
+    drop front_close(p, out);
+    pass NIL;
+};
+
+#[derive(Copy)]
+struct:Border = { bool:ok; bool:curved; int64:hx; int64:hy; };      // with its handle. Not ok when that would be far away
+
+// One border from (ax, ay) to (bx, by), where it goes in the directions u and v.
+func:border = Border(int64:ax, int64:ay, Point:u, int64:bx, int64:by, Point:v) pure never fails {
+    int64:sine = raw cross(u, v);
+    if ((raw abs64(sine)) < STRAIGHT) { pass Border{ ok: true, curved: false, hx: (ax + bx) >> 1i64, hy: (ay + by) >> 1i64 }; }
+    // The handle is where both tangents meet
+    int128:n = (((bx - ax) => int128) * (v.y => int128)) - (((by - ay) => int128) * (v.x => int128));
+    int64:along = raw narrowed(n / (sine => int128));
+    // On a curve that turns one way it is between the ends, ahead of the first and behind the second, or for the inner border of a narrow bend the other way round
+    Border:far = Border{ ok: false, curved: false, hx: ax, hy: ay };
+    if ((raw abs64(along)) > (raw abs64(bx - ax)) + (raw abs64(by - ay))) { pass far; }
+    int64:hx = ax + (raw times(along, u.x));
+    int64:hy = ay + (raw times(along, u.y));
+    int64:rest = (raw times(bx - hx, v.x)) + (raw times(by - hy, v.y));
+    int64:whole = (raw times(bx - ax, u.x)) + (raw times(by - ay, u.y));
+    if (((along < 0i64) != (whole < 0i64)) || ((rest < 0i64) != (whole < 0i64))) { pass far; }
+    pass Border{ ok: true, curved: true, hx: hx, hy: hy };
+};
+
+func:on_curve = int64(int64:p, int64:h, int64:q, int64:s) pure never fails {
+    int64:a = p + (raw times(h - p, s));
+    pass a + (raw times((h + (raw times(q - h, s))) - a, s));
+};
+
+// How far the point (mx, my), where a border goes in the direction w, is beside the curve that is drawn for it.
+func:beside = int64(int64:ax, int64:ay, Border:c, int64:bx, int64:by, int64:mx, int64:my, Point:w) pure never fails {
+    // The curve in the directions along w and across it, as seen from the point
+    int64:p = (raw times(ax - mx, w.x)) + (raw times(ay - my, w.y));
+    int64:h = (raw times(c.hx - mx, w.x)) + (raw times(c.hy - my, w.y));
+    int64:q = (raw times(bx - mx, w.x)) + (raw times(by - my, w.y));
+    if (((p < 0i64) == (q < 0i64)) || (p == q)) {
+        // It is not even between its ends: inside of a narrow bend the border goes back. That is covered anyway, if it is near
+        pass (raw min64((raw abs64(ax - mx)) + (raw abs64(ay - my)), (raw abs64(bx - mx)) + (raw abs64(by - my))));
+    }
+    int64:s = raw mul_div_round(0i64 - p, T_ONE, q - p);
+    int64:i = 0i64;
+    while (i < 3i64) decreases (3i64 - i) {
+        int64:slope = 2i64 * ((h - p) + (raw times((q - h) - (h - p), s)));
+        s = raw clamp64(s - (raw mul_div_round(raw on_curve(p, h, q, s), T_ONE, slope)), 0i64, T_ONE);
+        i = i + 1i64;
+    }
+    int64:g0 = (raw times(ay - my, w.x)) - (raw times(ax - mx, w.y));
+    int64:g1 = (raw times(c.hy - my, w.x)) - (raw times(c.hx - mx, w.y));
+    int64:g2 = (raw times(by - my, w.x)) - (raw times(bx - mx, w.y));
+    pass (raw abs64(raw on_curve(g0, g1, g2, s)));
+};
+
+fixed int64:COS_30 = 929887697i64;
+fixed int64:SHORTEST = 262144i64;       // 2^-12 of a curve: what turns more in it is a corner
+
+// Draws the part of a curve between two parameters. `join` is for the corner that it begins with.
+func:draw = NIL(Pen->:p, int64[]:out, Curve:c, int64:t0, int64:t1, LineJoin:join) never fails {
+    CurveAt:a = raw curve_at(c, t0);
+    Point:u = raw direction_at(c, t0, a, true);
+    if ((u.x == 0i64) && (u.y == 0i64)) { pass NIL; }
+    p.x = a.x;
+    p.y = a.y;
+    drop turn(p, out, u, join);
+    if (c.degree == 1i64) {
+        CurveAt:b = raw curve_at(c, t1);
+        int64:nx = raw times(p.half, 0i64 - u.y);
+        int64:ny = raw times(p.half, u.x);
+        drop front_point(p, out, CMD_LINE, b.x + nx, b.y + ny);
+        drop back_line(p, out, b.x - nx, b.y - ny);
+        p.x = b.x;
+        p.y = b.y;
+        pass NIL;
+    }
+    int64:t = t0;
+    int64:step = t1 - t0;
+    while ((t < t1) && (!p.full)) unbounded {
+        if (p.steps <= 0i64) {
+            p.full = true;
+            pass NIL;
+        }
+        p.steps = p.steps - 1i64;
+        step = raw min64(step, t1 - t);
+        CurveAt:b = raw curve_at(c, t + step);
+        Point:v = raw direction_at(c, t + step, b, false);
+        int64:ax = raw times(p.half, 0i64 - u.y);
+        int64:ay = raw times(p.half, u.x);
+        int64:bx = raw times(p.half, 0i64 - v.y);
+        int64:by = raw times(p.half, v.x);
+        Border:left = raw border(p.x + ax, p.y + ay, u, b.x + bx, b.y + by, v);
+        Border:right = raw border(p.x - ax, p.y - ay, u, b.x - bx, b.y - by, v);
+        // It is measured at a quarter and at three quarters, on both sides, and may turn in one direction only
+        bool:fits = (left.ok && right.ok && ((raw dot(u, v)) >= COS_30));
+        Point:before = u;
+        int64:to_left = 0i64;
+        int64:to_right = 0i64;
+        int64:k = 0i64;
+        while (fits && (k < 3i64)) decreases (3i64 - k) {
+            Point:w = v;
+            if (k < 2i64) {
+                int64:at = t + ((step >> 2i64) * (is (k == 0i64) : 1i64 : 3i64));
+                CurveAt:m = raw curve_at(c, at);
+                w = raw direction_at(c, at, m, true);
+                int64:mx = raw times(p.half, 0i64 - w.y);
+                int64:my = raw times(p.half, w.x);
+                fits = (((raw dot(u, w)) >= COS_30) && ((raw beside(p.x + ax, p.y + ay, left, b.x + bx, b.y + by, m.x + mx, m.y + my, w)) <= p.tolerance)
+                        && ((raw beside(p.x - ax, p.y - ay, right, b.x - bx, b.y - by, m.x - mx, m.y - my, w)) <= p.tolerance));
+            }
+            int64:s = raw cross(before, w);
+            to_left = raw max64(to_left, s);
+            to_right = raw max64(to_right, 0i64 - s);
+            before = w;
+            k = k + 1i64;
+        }
+        if (fits) {
+            // Both ways, but so little that it can't be seen
+            fits = ((raw times((raw abs64(b.x - p.x)) + (raw abs64(b.y - p.y)), raw min64(to_left, to_right))) <= p.tolerance * 4i64);
+        }
+        if (fits || (step <= SHORTEST)) {
+            bool:corner = ((!fits) && ((raw dot(u, v)) < COS_30));
+            if (corner) {
+                // Too sharp to be seen as a curve: to the middle of it, and around
+                p.x = b.x;
+                p.y = b.y;
+                drop front_point(p, out, CMD_LINE, b.x + ax, b.y + ay);
+                drop back_line(p, out, b.x - ax, b.y - ay);
+                if ((v.x != 0i64) || (v.y != 0i64)) { drop turn(p, out, v, LineJoin.Round); }
+            } else {
+                if (left.curved && right.curved && left.ok && right.ok) {
+                    drop front_quad(p, out, left.hx, left.hy, b.x + bx, b.y + by);
+                    drop back_quad(p, out, right.hx, right.hy, b.x - bx, b.y - by);
+                } else {
+                    drop front_point(p, out, CMD_LINE, b.x + bx, b.y + by);
+                    drop back_line(p, out, b.x - bx, b.y - by);
+                }
+                p.x = b.x;
+                p.y = b.y;
+                p.way = v;
+            }
+            t = t + step;
+            step = step * 2i64;
+            if (t < t1) {
+                // At a cusp it goes back the way it came
+                u = raw direction_at(c, t, b, true);
+                if ((u.x == 0i64) && (u.y == 0i64)) { u = p.way; }
+                drop turn(p, out, u, LineJoin.Round);
+            }
+        } else { step = step >> 1i64; }
+    }
+    pass NIL;
+};
+
+// The command of a path at i as a curve from (x, y). A CMD_CLOSE is a line to (sx, sy).
+func:command_curve = Curve(fixed int64[]:path, int64:i, int64:x, int64:y, int64:sx, int64:sy) never fails {
+    PathCmd:c = PathCmd{ verb: PathVerb.Line, x1: 0i64, y1: 0i64, x2: 0i64, y2: 0i64, x: sx, y: sy };
+    int64:k = path[i];
+    if (i + (raw command_size(k)) <= path.len) {
+        pick (k) {
+            (CMD_LINE) { c.x = path[i + 1i64]; c.y = path[i + 2i64]; },
+            (CMD_QUAD) {
+                c.verb = PathVerb.Quad;
+                c.x1 = path[i + 1i64]; c.y1 = path[i + 2i64]; c.x = path[i + 3i64]; c.y = path[i + 4i64];
+            },
+            (CMD_CUBIC) {
+                c.verb = PathVerb.Cubic;
+                c.x1 = path[i + 1i64]; c.y1 = path[i + 2i64]; c.x2 = path[i + 3i64]; c.y2 = path[i + 4i64]; c.x = path[i + 5i64]; c.y = path[i + 6i64];
+            },
+            (*) { }
+        }
+    }
+    pass (raw curve_of(x, y, c));
+};
+
+// A curve that never leaves its first point has no direction.
+func:is_dot = bool(Curve:c) pure never fails {
+    pass ((c.ax == 0i64) && (c.ay == 0i64) && (c.bx == 0i64) && (c.by == 0i64) && (c.cx == 0i64) && (c.cy == 0i64));
+};
+
+func:is_line_end = bool(int64:k) pure never fails { pass ((k == CMD_MOVE) || (k == CMD_CLOSE)); };
+
+// The length of all of a path. What closes a shape counts.
+pub func:path_length_of = int64(fixed int64[]:path, int64:tolerance) never fails {
+    int64:total = 0i64;
+    int64:x = 0i64;
+    int64:y = 0i64;
+    int64:sx = 0i64;
+    int64:sy = 0i64;
+    int64:i = 0i64;
+    while (i < path.len) decreases (path.len - i) {
+        int64:k = path[i];
+        int64:size = raw command_size(k);
+        if (i + size > path.len) { break; }
+        if (k == CMD_MOVE) {
+            x = path[i + 1i64];
+            y = path[i + 2i64];
+            sx = x;
+            sy = y;
+        } else {
+            Curve:c = raw command_curve(path, i, x, y, sx, sy);
+            int64:t = 0i64;
+            while (t < T_ONE) decreases (T_ONE - t) {
+                LengthTo:l = raw length_step(c, t, tolerance);
+                total = raw min64(total + l.len, 2305843009213693952i64);
+                t = raw max64(l.t, t + 1i64);
+            }
+            x = c.x3;
+            y = c.y3;
+        }
+        i = i + size;
+    }
+    pass total;
+};
+
+#[derive(Copy)]
+pub struct:StrokeResult = { bool:ok; int64:used; };     // not ok when `out` or the steps weren't enough. Else so many numbers of it are the outline
+
+// Writes the outline of a stroked path to `out`. `dashes` are lengths, none for a whole line. `steps` bounds the work.
+pub func:expand_stroke_to_filled_contours = StrokeResult(fixed int64[]:path, StrokeStyle:s, fixed int64[]:dashes, int64[]:out, int64:steps) never fails {
+    Pen:p = Pen{ front: 0i64, back: out.len, steps: steps, full: false, half: s.half, cap: s.cap, join: s.join, miter: s.miter, tolerance: raw max64(s.tolerance, 1i64), down: false,
+                 x: 0i64, y: 0i64, way: Point{ x: 0i64, y: 0i64 }, start_x: 0i64, start_y: 0i64, start_way: Point{ x: 0i64, y: 0i64 }, rx: 0i64, ry: 0i64, hold: false, once: false, over: false };
+    if (s.half <= 0i64) { pass StrokeResult{ ok: true, used: 0i64 }; }
+    int64:num = 1i64;
+    int64:den = 1i64;
+    if ((s.path_length > 0i64) && (dashes.len > 0i64)) {
+        num = raw path_length_of(path, p.tolerance);
+        den = s.path_length;
+    }
+    DashAt:start = raw dash_start(dashes, s.dash_offset, num, den);
+    int64:x = 0i64;
+    int64:y = 0i64;
+    int64:sx = 0i64;
+    int64:sy = 0i64;
+    bool:moved = false;         // the shape has a command that draws
+    bool:drawn = false;         // and one that goes somewhere
+    DashAt:dash = start;
+    int64:first = 0i64;         // where its commands begin
+    bool:later = false;         // the dash in which it begins is drawn last
+    int64:i = 0i64;
+    while ((i <= path.len) && (!p.full)) decreases (path.len - i) {
+        int64:k = is (i < path.len) : path[i] : CMD_MOVE;
+        int64:size = raw command_size(k);
+        if (k == CMD_MOVE) {
+            // The end of the line before
+            if (p.down) { drop lift(@p, out, false); }
+            else if (moved && (!drawn)) { drop put_dot(@p, out, x, y); }
+            moved = false;
+            drawn = false;
+            dash = start;
+            first = i + size;
+            later = false;
+            if (i + size <= path.len) {
+                x = path[i + 1i64];
+                y = path[i + 2i64];
+                sx = x;
+                sy = y;
+                later = ((!start.solid) && (raw is_drawn(start)));
+                if (later) { later = raw is_closed(path, first); }
+                p.hold = later;
+            }
+        } else {
+            Curve:c = raw command_curve(path, i, x, y, sx, sy);
+            moved = true;
+            if (!(raw is_dot(c))) {
+                drawn = true;
+                if (dash.solid) { drop draw(@p, out, c, 0i64, T_ONE, p.join); } else { dash = raw draw_dashes(@p, out, c, dash, dashes, num, den); }
+            }
+            x = c.x3;
+            y = c.y3;
+            if (k == CMD_CLOSE) {
+                if (!drawn) { drop put_dot(@p, out, x, y); }
+                else if (dash.solid) { drop lift(@p, out, true); }
+                else if (later) { drop draw_first_dash(@p, out, path, first, i, sx, sy, start, dashes, num, den); }
+                else if (p.down) { drop lift(@p, out, false); }
+                p.hold = false;
+                moved = false;
+                drawn = false;
+                dash = start;
+            }
+        }
+        i = i + size;
+    }
+    if (p.full) { pass StrokeResult{ ok: false, used: 0i64 }; }
+    pass StrokeResult{ ok: true, used: p.front };
+};
+
+// Whether the shape whose commands begin at i is closed.
+func:is_closed = bool(fixed int64[]:path, int64:from) never fails {
+    int64:i = from;
+    while (i < path.len) decreases (path.len - i) {
+        if (raw is_line_end(path[i])) { pass (path[i] == CMD_CLOSE); }
+        i = i + (raw command_size(path[i]));
+    }
+    pass false;
+};
+
+// The closed shape path[from...] up to the CMD_CLOSE at `to` begins at (x, y), in the dash `start`. Draws only that one, from where the pen is. If it is longer than the shape, it is
+// a line that ends where it began, with two caps and not with a corner.
+func:draw_first_dash = NIL(Pen->:p, int64[]:out, fixed int64[]:path, int64:from, int64:to, int64:x, int64:y, DashAt:start, fixed int64[]:dashes, int64:num, int64:den) never fails {
+    bool:whole = p.hold;
+    p.hold = false;
+    p.once = true;
+    p.over = false;
+    int64:at_x = x;
+    int64:at_y = y;
+    DashAt:d = start;
+    int64:i = from;
+    while ((i <= to) && (!p.over) && (!p.full)) decreases (path.len - i) {
+        Curve:c = raw command_curve(path, i, at_x, at_y, x, y);
+        if (!(raw is_dot(c))) {
+            if (whole) { drop draw(p, out, c, 0i64, T_ONE, p.join); } else { d = raw draw_dashes(p, out, c, d, dashes, num, den); }
+        }
+        at_x = c.x3;
+        at_y = c.y3;
+        i = i + (raw command_size(path[i]));
+    }
+    if (p.down) { drop lift(p, out, false); }
+    p.once = false;
+    pass NIL;
+};
+
+// A line without a length has only its caps, as if it went to the right.
+func:put_dot = NIL(Pen->:p, int64[]:out, int64:x, int64:y) never fails {
+    if (p.cap == LineCap.Butt) { pass NIL; }
+    p.x = x;
+    p.y = y;
+    drop turn(p, out, Point{ x: Q30, y: 0i64 }, LineJoin.Bevel);
+    drop lift(p, out, false);
+    pass NIL;
+};
+
+// Draws the parts of a curve that the pattern shows, from `at` on, and says where the pattern is at its end.
+func:draw_dashes = DashAt(Pen->:p, int64[]:out, Curve:c, DashAt:at, fixed int64[]:dashes, int64:num, int64:den) never fails {
+    DashAt:d = at;
+    int64:t = 0i64;
+    while ((t < T_ONE) && (!p.full)) decreases (T_ONE - t) {
+        LengthTo:l = raw length_step(c, t, p.tolerance);
+        int64:from = t;                 // where this step began, and how much of it is done
+        int64:done = 0i64;
+        int64:here = t;
+        // What begins just at the end of the curve belongs to the next one, if there is any
+        while ((!p.full) && ((d.left < l.len - done) || ((d.left == l.len - done) && (l.t < T_ONE)))) unbounded {
+            if (p.steps <= 0i64) { p.full = true; }
+            p.steps = p.steps - 1i64;
+            done = done + d.left;
+            int64:next = raw max64(raw parameter_at_length(c, from, l.t, l.len, done), here);
+            if (p.hold) { p.hold = false; }
+            else if (raw is_drawn(d)) {
+                if (next > here) { drop draw(p, out, c, here, next, p.join); }
+                if (!p.down) {
+                    // A dash without a length
+                    if (p.cap != LineCap.Butt) {
+                        CurveAt:q = raw curve_at(c, next);
+                        Point:way = raw direction_at(c, next, q, next < T_ONE);
+                        p.x = q.x;
+                        p.y = q.y;
+                        drop turn(p, out, way, LineJoin.Bevel);
+                        drop lift(p, out, false);
+                    }
+                } else { drop lift(p, out, false); }
+            }
+            here = next;
+            d = raw next_dash(dashes, d, num, den);
+            if (p.once) {
+                p.over = true;
+                pass d;
+            }
+        }
+        d.left = d.left - (l.len - done);
+        if ((raw is_drawn(d)) && (l.t > here) && (!p.hold)) { drop draw(p, out, c, here, l.t, p.join); }
+        t = raw max64(l.t, t + 1i64);
+    }
+    pass d;
+};

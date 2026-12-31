@@ -1,0 +1,151 @@
+mod:wp13_strokes;
+
+use "../src/contracts/compiled_ir.npk".*;
+use "../src/contracts/svg_types.npk".*;
+use "../src/geom/curve_math.npk".*;
+use "../src/geom/dash_stepper.npk".*;
+use "../src/geom/fixed_math.npk".*;
+use "../src/geom/path_arc_parser.npk".*;
+use "../src/geom/stroke_dash_expand.npk".*;
+use "./batch.npk".*;
+use "./veil.npk".*;
+use "./words.npk".*;
+
+
+func:put_path = NIL(List<int64>->:l, List<PathCmd>->:p, int64:tolerance) never fails {
+    int64:i = 0i64;
+    int64:x = 0i64;
+    int64:y = 0i64;
+    while (i < p.count) decreases (p.count - i) {
+        PathCmd:c = (<-p)[i];
+        pick (c.verb) {
+            (PathVerb.Move) { drop list_push(l, CMD_MOVE); },
+            (PathVerb.Line) { drop list_push(l, CMD_LINE); },
+            (PathVerb.Quad) { drop list_push(l, CMD_QUAD); drop list_push(l, c.x1); drop list_push(l, c.y1); },
+            (PathVerb.Cubic) { drop list_push(l, CMD_CUBIC); drop list_push(l, c.x1); drop list_push(l, c.y1); drop list_push(l, c.x2); drop list_push(l, c.y2); },
+            (PathVerb.Close) { drop list_push(l, CMD_CLOSE); },
+            (PathVerb.Arc) {
+                EllipseArc:a = raw arc_of(x, y, c, tolerance);
+                int64:k = 0i64;
+                while (k < a.pieces) decreases (a.pieces - k) {
+                    PathCmd:q = raw arc_piece(a, k, c.x, c.y);
+                    if (q.verb == PathVerb.Line) { drop list_push(l, CMD_LINE); }
+                    else { drop list_push(l, CMD_CUBIC); drop list_push(l, q.x1); drop list_push(l, q.y1); drop list_push(l, q.x2); drop list_push(l, q.y2); }
+                    drop list_push(l, q.x);
+                    drop list_push(l, q.y);
+                    k = k + 1i64;
+                }
+            }
+        }
+        if ((c.verb != PathVerb.Close) && (c.verb != PathVerb.Arc)) { drop list_push(l, c.x); drop list_push(l, c.y); }
+        x = c.x;
+        y = c.y;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// A case is: the width, the kinds, the limit of miters, the offset, the tolerance and the length that the path is said to have; then the number of dashes, these, and the path.
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    Out:o = raw out_make();
+    List<int64>:out = raw list_init::<int64>(1024i64);
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        o.n = 0i64;
+        int64:n = raw get64(b, c.from);
+        List<int64>:dashes = raw list_init::<int64>(4i64);
+        int64:i = 0i64;
+        while (i < n) decreases (n - i) { drop list_push(@dashes, raw get64(b, c.from + 8i64 + (8i64 * i))); i = i + 1i64; }
+        List<PathCmd>:p = raw list_init::<PathCmd>(16i64);
+        discard(raw parse_svg_path_d(b, c.from + 8i64 + (8i64 * n), c.to, @p, 1000000i64));
+        List<int64>:line = raw list_init::<int64>(64i64);
+        drop put_path(@line, @p, c.n[4i64]);
+        int64:kinds = c.n[1i64];
+        if (kinds >= 256i64) {
+            // How long it is, and what is around it
+            drop put64(@o, raw path_length_of(line[0i64...line.count], c.n[4i64]));
+            Box:r = EMPTY_BOX;
+            int64:x = 0i64;
+            int64:y = 0i64;
+            i = 0i64;
+            while (i < p.count) decreases (p.count - i) {
+                if ((p[i].verb != PathVerb.Move) && (p[i].verb != PathVerb.Arc)) { r = raw with_curve(r, raw curve_of(x, y, p[i])); }
+                x = p[i].x;
+                y = p[i].y;
+                i = i + 1i64;
+            }
+            drop put64(@o, r.x0); drop put64(@o, r.y0); drop put64(@o, r.x1); drop put64(@o, r.y1);
+            drop answer(1i64, 0i64, 0i64, 0i64, o.bytes[0i64...o.n]);
+        } else {
+            StrokeStyle:s = StrokeStyle{ half: c.n[0i64] / 2i64, cap: raw cap_of(kinds & 15i64), join: raw join_of(kinds >> 4i64), miter: c.n[2i64], dash_offset: c.n[3i64],
+                                         path_length: c.n[5i64], tolerance: c.n[4i64] };
+            StrokeResult:r = StrokeResult{ ok: false, used: 0i64 };
+            int64:room = 1024i64;
+            while ((!r.ok) && (room <= 1048576i64)) decreases (1048576i64 - room) {
+                while (out.count < room) decreases (room - out.count) { drop list_push(@out, 0i64); }
+                r = raw expand_stroke_to_filled_contours(line[0i64...line.count], s, dashes[0i64...dashes.count], out[0i64...room], 262144i64);
+                room = room * 4i64;
+            }
+            i = 0i64;
+            while (i < r.used) decreases (r.used - i) { drop put64(@o, out[i]); i = i + 1i64; }
+            drop answer(is (r.ok) : 1i64 : 0i64, room, 0i64, 0i64, o.bytes[0i64...o.n]);
+        }
+        at = c.to;
+    }
+    pass NIL;
+};
+
+func:any_point = int64() never fails { pass (raw clamp64(raw veil_any(5i64), 0i64 - LOCAL_MOST, LOCAL_MOST)); };
+
+pub func:proof_curves = int32() never fails {
+    PathCmd:c = PathCmd{ verb: PathVerb.Cubic, x1: raw any_point(), y1: raw any_point(), x2: raw any_point(), y2: raw any_point(), x: raw any_point(), y: raw any_point() };
+    if ((raw veil_any(1i64)) == 7i64) { c.verb = PathVerb.Quad; }
+    Curve:v = raw curve_of(raw any_point(), raw any_point(), c);
+    int64:t = raw clamp64(raw veil_any(5i64), 0i64, T_ONE);
+    CurveAt:p = raw curve_at(v, t);
+    discard(raw direction_at(v, t, p, true));
+    discard(raw with_curve(EMPTY_BOX, v));
+    discard(raw length_step(v, t, raw veil_any(9i64)));
+    discard(raw parameter_at_length(v, 0i64, t, raw any_point(), raw any_point()));
+    pass 0i32;
+};
+
+pub func:proof_dashes = int32() never fails {
+    int64[4]:d = [raw veil_any(1i64), raw veil_any(2i64), raw veil_any(3i64), raw veil_any(4i64)];
+    int64:n = raw veil_int(3i64, 0i64, 4i64);
+    int64:num = raw veil_any(1i64);
+    int64:den = raw veil_any(1i64);
+    DashAt:a = raw dash_start(d[0i64...n], raw veil_any(7i64), num, den);
+    a.index = raw veil_int(1i64, 0i64, 8i64);
+    discard(raw next_dash(d[0i64...n], a, num, den));
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len > 1i64) { drop run(raw arg(argv, 1i64)); exit 0i32; }
+    exit (raw proof_curves()) + (raw proof_dashes());
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

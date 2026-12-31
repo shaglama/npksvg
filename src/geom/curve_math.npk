@@ -1,0 +1,272 @@
+mod:curve_math;
+
+// One line or curve of a path, as a function of a parameter from 0 to 1: where it is, which way it goes, how long it is, and what is around it.
+use "../contracts/svg_types.npk".*;
+use "./fixed_math.npk".*;
+use "./path_arc_parser.npk".{PathCmd, PathVerb};
+
+pub fixed int64:T_ONE = 1073741824i64;       // parameters have 30 fractional bits
+
+// The points of a curve relative to its first one, in units that make the largest of them nearly 2^31, so that products with a parameter fit into 64 bits.
+#[derive(Copy)]
+pub struct:Curve = {
+    int64:degree;               // 1, 2 or 3
+    int64:x0; int64:y0;         // both ends as they are
+    int64:x3; int64:y3;
+    int64:up;                   // the units are 2^up times as small, or as large for negative ones
+    int64:ax; int64:ay;         // the handles and the end. A curve of degree 2 has only a, a line none
+    int64:bx; int64:by;
+    int64:cx; int64:cy;
+};
+
+func:rescaled = int64(int64:v, int64:up) pure never fails {
+    pass (is (up >= 0i64) : v << up : (v + (1i64 << (-1i64 - up))) >> (0i64 - up));
+};
+
+pub func:curve_of = Curve(int64:x0, int64:y0, PathCmd:c) pure never fails {
+    int64:degree = is (c.verb == PathVerb.Cubic) : 3i64 : (is (c.verb == PathVerb.Quad) : 2i64 : 1i64);
+    int64:ax = is (degree > 1i64) : c.x1 - x0 : 0i64;
+    int64:ay = is (degree > 1i64) : c.y1 - y0 : 0i64;
+    int64:bx = is (degree > 2i64) : c.x2 - x0 : 0i64;
+    int64:by = is (degree > 2i64) : c.y2 - y0 : 0i64;
+    int64:cx = c.x - x0;
+    int64:cy = c.y - y0;
+    int64:most = raw max64(raw max64(raw max64(raw abs64(ax), raw abs64(ay)), raw max64(raw abs64(bx), raw abs64(by))), raw max64(raw abs64(cx), raw abs64(cy)));
+    int64:up = raw clamp64(30i64 - (raw bit_length(most)), -34i64, 30i64);
+    pass Curve{ degree: degree, x0: x0, y0: y0, x3: c.x, y3: c.y, up: up, ax: raw rescaled(ax, up), ay: raw rescaled(ay, up), bx: raw rescaled(bx, up), by: raw rescaled(by, up),
+                cx: raw rescaled(cx, up), cy: raw rescaled(cy, up) };
+};
+
+func:between = int64(int64:p, int64:q, int64:t) pure never fails { pass p + ((((q - p) * t) + 536870912i64) >> 30i64); };
+
+#[derive(Copy)]
+pub struct:CurveAt = { int64:x; int64:y; int64:dx; int64:dy; };     // the point, as it is, and the derivative, in units of the curve
+
+func:at_scaled = CurveAt(Curve:c, int64:t) pure never fails {
+    if (c.degree == 1i64) { pass CurveAt{ x: raw between(0i64, c.cx, t), y: raw between(0i64, c.cy, t), dx: c.cx, dy: c.cy }; }
+    if (c.degree == 2i64) {
+        int64:px = raw between(0i64, c.ax, t);
+        int64:py = raw between(0i64, c.ay, t);
+        int64:qx = raw between(c.ax, c.cx, t);
+        int64:qy = raw between(c.ay, c.cy, t);
+        pass CurveAt{ x: raw between(px, qx, t), y: raw between(py, qy, t), dx: 2i64 * (qx - px), dy: 2i64 * (qy - py) };
+    }
+    int64:px = raw between(0i64, c.ax, t);
+    int64:py = raw between(0i64, c.ay, t);
+    int64:qx = raw between(c.ax, c.bx, t);
+    int64:qy = raw between(c.ay, c.by, t);
+    int64:rx = raw between(c.bx, c.cx, t);
+    int64:ry = raw between(c.by, c.cy, t);
+    int64:ux = raw between(px, qx, t);
+    int64:uy = raw between(py, qy, t);
+    int64:vx = raw between(qx, rx, t);
+    int64:vy = raw between(qy, ry, t);
+    pass CurveAt{ x: raw between(ux, vx, t), y: raw between(uy, vy, t), dx: 3i64 * (vx - ux), dy: 3i64 * (vy - uy) };
+};
+
+pub func:curve_at = CurveAt(Curve:c, int64:t) pure never fails {
+    CurveAt:p = raw at_scaled(c, t);
+    if (t <= 0i64) {
+        p.x = c.x0;
+        p.y = c.y0;
+    }
+    else if (t >= T_ONE) {
+        p.x = c.x3;
+        p.y = c.y3;
+    }
+    else {
+        p.x = c.x0 + (raw rescaled(p.x, 0i64 - c.up));
+        p.y = c.y0 + (raw rescaled(p.y, 0i64 - c.up));
+    }
+    pass p;
+};
+
+// A direction as a vector of the length 1, with 30 fractional bits. (0, 0) for none.
+pub func:unit_vector = Point(int64:x, int64:y) pure never fails {
+    int64:most = raw max64(raw abs64(x), raw abs64(y));
+    if (most == 0i64) { pass Point{ x: 0i64, y: 0i64 }; }
+    if (x == 0i64) { pass Point{ x: 0i64, y: is (y > 0i64) : Q30 : -Q30 }; }
+    if (y == 0i64) { pass Point{ x: is (x > 0i64) : Q30 : -Q30, y: 0i64 }; }
+    int64:room = 30i64 - (raw bit_length(most));
+    int64:u = raw rescaled(x, raw max64(room, -62i64));
+    int64:v = raw rescaled(y, raw max64(room, -62i64));
+    // The length has 31 bits, and one step more makes it 15 bits finer
+    int64:n = (u * u) + (v * v);
+    int64:len = raw isqrt_floor(n);
+    if (len <= 0i64) { pass Point{ x: Q30, y: 0i64 }; }
+    int64:fine = (len << 15i64) + (((n - (len * len)) << 14i64) / len);
+    if (fine <= 0i64) { pass Point{ x: Q30, y: 0i64 }; }
+    pass Point{ x: raw mul_div_round(u, 35184372088832i64, fine), y: raw mul_div_round(v, 35184372088832i64, fine) };
+};
+
+fixed int64:STILL = 4096i64;                // a derivative that is shorter says nothing about the direction
+fixed int64:ASIDE = 1048576i64;             // 2^-10
+
+// The direction at t, coming from before (`ahead` false) or going on (true). At a cusp these are opposite.
+pub func:direction_at = Point(Curve:c, int64:t, CurveAt:p, bool:ahead) pure never fails {
+    if (c.degree == 1i64) { pass (raw unit_vector(c.x3 - c.x0, c.y3 - c.y0)); }
+    if ((t <= 0i64) || (t >= T_ONE)) {
+        // The first point that is somewhere else
+        bool:start = (t <= 0i64);
+        int64:nx = is (start) : c.ax : (is (c.degree == 3i64) : c.cx - c.bx : c.cx - c.ax);
+        int64:ny = is (start) : c.ay : (is (c.degree == 3i64) : c.cy - c.by : c.cy - c.ay);
+        if ((nx == 0i64) && (ny == 0i64) && (c.degree == 3i64)) {
+            nx = is (start) : c.bx : c.cx - c.ax;
+            ny = is (start) : c.by : c.cy - c.ay;
+        }
+        if ((nx == 0i64) && (ny == 0i64)) {
+            nx = c.cx;
+            ny = c.cy;
+        }
+        pass (raw unit_vector(nx, ny));
+    }
+    if (((raw abs64(p.dx)) >= STILL) || ((raw abs64(p.dy)) >= STILL)) { pass (raw unit_vector(p.dx, p.dy)); }
+    CurveAt:here = raw at_scaled(c, t);
+    CurveAt:there = raw at_scaled(c, is (ahead) : raw min64(t + ASIDE, T_ONE) : raw max64(t - ASIDE, 0i64));
+    pass (raw unit_vector(is (ahead) : there.x - here.x : here.x - there.x, is (ahead) : there.y - here.y : here.y - there.y));
+};
+
+// --- Lengths
+
+// The nodes and weights of Gauss and Legendre for five points between 0 and 1, with 30 fractional bits. The weights are for twice the interval.
+fixed int64[5]:NODES = [50369312i64, 247782402i64, 536870912i64, 825959422i64, 1023372512i64];
+fixed int64[5]:WEIGHTS = [254398306i64, 513923622i64, 610839792i64, 513923622i64, 254398306i64];
+
+// How long the curve is from t0 to t1 as if it were smooth, in units of the curve.
+func:smooth_length = int64(Curve:c, int64:t0, int64:t1) pure never fails {
+    int64:total = 0i64;
+    int64:i = 0i64;
+    while (i < 5i64) decreases (5i64 - i) {
+        CurveAt:p = raw at_scaled(c, t0 + ((((t1 - t0) * NODES[i]) + 536870912i64) >> 30i64));
+        // The derivative has up to 35 bits
+        total = total + (raw mul_shift_round(raw length_of(p.dx, p.dy), WEIGHTS[i], 20i64));
+        i = i + 1i64;
+    }
+    // 11 more bits came from the weights
+    pass (raw mul_shift_round(total, t1 - t0, 41i64));
+};
+
+// The length of a vector with up to 35 bits, to one part in 2^28 or one unit.
+func:length_of = int64(int64:x, int64:y) pure never fails {
+    int64:most = raw max64(raw abs64(x), raw abs64(y));
+    int64:down = raw clamp64((raw bit_length(most)) - 31i64, -31i64, 8i64);
+    if (down > 0i64) {
+        int64:u = x >> down;
+        int64:v = y >> down;
+        pass (raw isqrt_floor((u * u) + (v * v))) << down;
+    }
+    int64:u = x << (0i64 - down);
+    int64:v = y << (0i64 - down);
+    pass (raw isqrt_floor((u * u) + (v * v))) >> (0i64 - down);
+};
+
+// Whether a curve goes about the same way at t, in the middle of the step, and behind it.
+func:keeps_going = bool(Curve:c, int64:t, int64:step) pure never fails {
+    CurveAt:p = raw at_scaled(c, t);
+    CurveAt:q = raw at_scaled(c, t + (step >> 1i64));
+    CurveAt:r = raw at_scaled(c, t + step);
+    // With 24 bits, their products don't grow too large
+    pass ((((p.dx >> 5i64) * (q.dx >> 5i64)) + ((p.dy >> 5i64) * (q.dy >> 5i64)) >= 0i64) && (((q.dx >> 5i64) * (r.dx >> 5i64)) + ((q.dy >> 5i64) * (r.dy >> 5i64)) >= 0i64));
+};
+
+#[derive(Copy)]
+pub struct:LengthTo = { int64:t; int64:len; };      // how far the parameter went, and how long that is, with LOCAL_BITS
+
+// The length from t on, up to 1 or to where it can't be had in one step without being off by more than `tolerance`.
+pub func:length_step = LengthTo(Curve:c, int64:t, int64:tolerance) pure never fails {
+    if (c.degree == 1i64) { pass LengthTo{ t: T_ONE, len: raw length_floor(raw mul_shift_round(c.x3 - c.x0, T_ONE - t, 30i64), raw mul_shift_round(c.y3 - c.y0, T_ONE - t, 30i64)) }; }
+    int64:allowed = raw max64(raw rescaled(raw min64(tolerance, 1i64 << 28i64), c.up), 4i64);
+    int64:step = T_ONE - t;
+    int64:whole = raw smooth_length(c, t, t + step);
+    while (step > 262144i64) decreases step {
+        int64:half = step >> 1i64;
+        int64:first = raw smooth_length(c, t, t + half);
+        int64:both = first + (raw smooth_length(c, t + half, t + step));
+        // Where a curve comes to a stop its speed has a corner, and both can be wrong by the same
+        if (((raw abs64(both - whole)) <= allowed) && (raw keeps_going(c, t, step))) { pass LengthTo{ t: t + step, len: raw rescaled(both, 0i64 - c.up) }; }
+        step = half;
+        whole = first;
+    }
+    pass LengthTo{ t: t + step, len: raw rescaled(whole, 0i64 - c.up) };
+};
+
+// The parameter between t0 and t1 up to which the curve is `len` long from t0 on. It is `whole` long up to t1.
+pub func:parameter_at_length = int64(Curve:c, int64:t0, int64:t1, int64:whole, int64:len) pure never fails {
+    if ((len <= 0i64) || (whole <= 0i64)) { pass t0; }
+    if (len >= whole) { pass t1; }
+    int64:t = t0 + (raw mul_div_round(t1 - t0, len, whole));
+    if (c.degree == 1i64) { pass t; }
+    int64:want = raw rescaled(len, c.up);
+    int64:low = t0;
+    int64:high = t1;
+    int64:i = 0i64;
+    while ((i < 12i64) && (high - low > 1i64)) decreases (12i64 - i) {
+        int64:off = (raw smooth_length(c, t0, t)) - want;
+        if (off > 0i64) { high = t; } else { low = t; }
+        if ((raw abs64(off)) <= 1i64) { pass t; }
+        CurveAt:p = raw at_scaled(c, t);
+        int64:next = t - (raw mul_div_round(off, T_ONE, raw length_of(p.dx, p.dy)));
+        // Newton's step, unless it leaves what is known to contain it
+        if ((next <= low) || (next >= high)) { next = (low + high) >> 1i64; }
+        if (next == t) { pass t; }
+        t = next;
+        i = i + 1i64;
+    }
+    pass t;
+};
+
+// --- What is around a curve
+
+pub func:with_point = Box(Box:b, int64:x, int64:y) pure never fails {
+    pass Box{ x0: raw min64(b.x0, x), y0: raw min64(b.y0, y), x1: raw max64(b.x1, x), y1: raw max64(b.y1, y) };
+};
+
+// No point is in it yet.
+pub fixed Box:EMPTY_BOX = Box{ x0: 9223372036854775807i64, y0: 9223372036854775807i64, x1: -9223372036854775807i64, y1: -9223372036854775807i64 };
+
+// The parameters where one coordinate of a cubic curve turns: roots of a t^2 + 2 b t + c between 0 and 1. -1 for none.
+#[derive(Copy)]
+struct:Roots = { int64:p; int64:q; };
+
+func:turns = Roots(int64:a, int64:b, int64:c) pure never fails {
+    Roots:r = Roots{ p: -1i64, q: -1i64 };
+    if (a == 0i64) {
+        if (b != 0i64) { r.p = raw mul_div_round(0i64 - c, T_ONE >> 1i64, b); }
+        pass r;
+    }
+    int128:d = ((b => int128) * (b => int128)) - ((a => int128) * (c => int128));
+    if (d < 0i128) { pass r; }
+    int64:s = raw isqrt_floor_128(d);
+    // The root that adds two numbers of the same sign, and from it the other one
+    int64:q = is (b >= 0i64) : 0i64 - b - s : s - b;
+    r.p = raw mul_div_round(q, T_ONE, a);
+    if (q != 0i64) { r.q = raw mul_div_round(c, T_ONE, q); }
+    pass r;
+};
+
+func:inside = bool(int64:t) pure never fails { pass ((t > 0i64) && (t < T_ONE)); };
+
+// The box around what is in b and a curve.
+pub func:with_curve = Box(Box:b, Curve:c) pure never fails {
+    Box:r = raw with_point(raw with_point(b, c.x0, c.y0), c.x3, c.y3);
+    if (c.degree == 1i64) { pass r; }
+    Roots:x = Roots{ p: -1i64, q: -1i64 };
+    Roots:y = x;
+    if (c.degree == 2i64) {
+        x = raw turns(0i64, c.cx - (2i64 * c.ax), 2i64 * c.ax);
+        y = raw turns(0i64, c.cy - (2i64 * c.ay), 2i64 * c.ay);
+    } else {
+        x = raw turns(c.cx - (3i64 * c.bx) + (3i64 * c.ax), c.bx - (2i64 * c.ax), c.ax);
+        y = raw turns(c.cy - (3i64 * c.by) + (3i64 * c.ay), c.by - (2i64 * c.ay), c.ay);
+    }
+    int64[4]:t = [x.p, x.q, y.p, y.q];
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) {
+        if (raw inside(t[i])) {
+            CurveAt:p = raw curve_at(c, t[i]);
+            r = raw with_point(r, p.x, p.y);
+        }
+        i = i + 1i64;
+    }
+    pass r;
+};

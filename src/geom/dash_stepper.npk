@@ -1,0 +1,61 @@
+mod:dash_stepper;
+
+// The pattern of a dashed line: which part of it is where. Lengths may have any unit.
+use "./fixed_math.npk".*;
+
+// Where a pattern of the length `sum` begins for an offset: from 0 up to `sum`, or -1 when there is nothing to repeat and the line is a whole one.
+pub func:normalize_dash_offset = int64(int64:sum, int64:offset, bool:has_negative) pure never fails {
+    if (has_negative || (sum <= 0i64)) { pass -1i64; }
+    int64:rest = offset % sum;
+    pass (is (rest < 0i64) : rest + sum : rest);
+};
+
+// A place in a pattern. Even parts are drawn, odd ones aren't, and an odd number of them counts twice, so that the second time is the other way round.
+#[derive(Copy)]
+pub struct:DashAt = { bool:solid; int64:index; int64:left; };       // `solid` without a pattern. `left` is what is left of the part
+
+pub fixed int64:MOST_DASHES = 65536i64;
+
+// The length of a part, after all have been made num / den times as long.
+pub func:dash_length = int64(fixed int64[]:dashes, int64:index, int64:num, int64:den) never fails {
+    if (dashes.len <= 0i64) { pass 0i64; }
+    int64:i = index % dashes.len;
+    if (i < 0i64) { pass 0i64; }
+    pass (raw mul_div_round(dashes[i], num, den));
+};
+
+pub func:dash_start = DashAt(fixed int64[]:dashes, int64:offset, int64:num, int64:den) never fails {
+    DashAt:none = DashAt{ solid: true, index: 0i64, left: 0i64 };
+    if ((dashes.len <= 0i64) || (dashes.len > MOST_DASHES) || (num <= 0i64) || (den <= 0i64)) { pass none; }
+    int64:sum = 0i64;
+    bool:negative = false;
+    int64:i = 0i64;
+    while (i < dashes.len) decreases (dashes.len - i) {
+        int64:d = raw dash_length(dashes, i, num, den);
+        if (d < 0i64) { negative = true; }
+        sum = raw min64(sum + (raw clamp64(d, 0i64, 1152921504606846976i64)), 1152921504606846976i64);
+        i = i + 1i64;
+    }
+    if ((dashes.len & 1i64) != 0i64) { sum = sum * 2i64; }
+    int64:at = raw normalize_dash_offset(sum, raw mul_div_round(offset, num, den), negative);
+    if (at < 0i64) { pass none; }
+    int64:parts = is ((dashes.len & 1i64) != 0i64) : 2i64 * dashes.len : dashes.len;
+    i = 0i64;
+    while (i < parts) decreases (parts - i) {
+        int64:d = raw dash_length(dashes, i, num, den);
+        // Also a drawn part without a length, which has two caps
+        if ((at < d) || ((at == 0i64) && (d == 0i64) && ((i & 1i64) == 0i64))) { pass DashAt{ solid: false, index: i, left: d - at }; }
+        at = at - d;
+        i = i + 1i64;
+    }
+    pass DashAt{ solid: false, index: 0i64, left: raw dash_length(dashes, 0i64, num, den) };
+};
+
+pub func:next_dash = DashAt(fixed int64[]:dashes, DashAt:at, int64:num, int64:den) never fails {
+    if (at.solid || (dashes.len <= 0i64)) { pass at; }
+    int64:parts = is ((dashes.len & 1i64) != 0i64) : 2i64 * dashes.len : dashes.len;
+    int64:i = is (at.index + 1i64 < parts) : at.index + 1i64 : 0i64;
+    pass DashAt{ solid: false, index: i, left: raw dash_length(dashes, i, num, den) };
+};
+
+pub func:is_drawn = bool(DashAt:at) pure never fails { pass (at.solid || ((at.index & 1i64) == 0i64)); };

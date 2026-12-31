@@ -54,6 +54,7 @@ step "WP-01 the words of an asset, and maps of the plane" python3 -B tests/wp01_
 step "WP-03 to WP-05 packed files, encodings and XML, next to expat (AT-SVG-03 to 05)" python3 -B tests/wp05_xml.py
 step "WP-07 styles, references and what is drawn (AT-SVG-06, 08)" python3 -B tests/wp07_cascade.py
 step "WP-06, WP-08 to WP-10 paths, arcs, transforms, view boxes, lengths and colours (AT-SVG-07, 09 to 11)" python3 -B tests/wp10_paths.py
+step "WP-11 to WP-13 dashes and strokes, next to resvg (AT-SVG-12, 13)" python3 -B tests/wp13_strokes.py
 step "WP-30 fixed-point numbers (AT-SVG-26)" python3 -B tests/wp30_math.py
 
 echo "[ci] $ran of $count steps passed (part $part/$parts)$( (( has_nikos )) || echo ', without the proofs')"
