@@ -108,7 +108,7 @@ npksvgc icons/*.svg -o icons.npksvgb --emit-npk icons.npk --mod icons
 | XML | 52,000 documents, half of them with errors, are read or refused as by expat |
 | Style sheets | 87,000 elements of random documents match the rules that they should |
 | Numbers | Two million products, quotients, roots, sines and decimals next to exact ones |
-| Spoiled drawings | 50,000 in each run, and eight million in all: no trap, and every asset that comes out is good |
+| Spoiled drawings | 50,000 in each run, and more than four million in all: no trap, and every asset that comes out is good |
 | Small files that would become very large | 28 kinds, each refused within 64 MiB and a second |
 | Packs | 12,000 spoiled assets are refused or can be used |
 | Proofs | NIKOS, on 18 harnesses that give any numbers, texts and words to the parsers, the geometry, the arithmetic, and all that reads assets and packs: no fault of memory and no undefined operation |

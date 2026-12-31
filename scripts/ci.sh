@@ -56,6 +56,7 @@ step "WP-07 styles, references and what is drawn (AT-SVG-06, 08)" python3 -B tes
 step "WP-06, WP-08 to WP-10 paths, arcs, transforms, view boxes, lengths and colours (AT-SVG-07, 09 to 11)" python3 -B tests/wp10_paths.py
 step "WP-11 to WP-13 dashes and strokes, next to resvg (AT-SVG-12, 13)" python3 -B tests/wp13_strokes.py
 step "WP-14, WP-16, WP-28 gradients, clips, masks, patterns and markers (AT-SVG-15, 16, 24)" python3 -B tests/wp14_lowering.py
+step "WP-14 groups inside of each other, next to resvg (AT-SVG-15, 16)" python3 -B tests/wp14_groups.py
 step "WP-15 text and pictures (AT-SVG-17)" python3 -B tests/wp15_text.py
 step "WP-17, WP-23 packs and npksvgc (AT-SVG-20)" python3 -B tests/wp17_pack.py
 step "WP-19 bombs (AT-SVG-06, 17, 24)" python3 -B tests/wp19_bombs.py

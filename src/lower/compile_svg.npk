@@ -827,7 +827,9 @@ func:enter<H: SvgHooks> = NIL(SvgWork->:w, SvgLowering->:l, H->:hooks, int64:nod
     if (!o.solid) {
         if (s.mask >= 0i64) { if (!(raw is_referred(l, s.mask))) { o.mask = s.mask; } }
         bool:faint = ((s.opacity < Q16) && (!detached));
-        bool:apart = (((s.blend != 0i64) || s.isolate) && (!detached));
+        // What is in a clipped group sees nothing of what is behind that: CSS makes a group of it
+        bool:clipped = ((s.clip_path != NO_REFERENCE) && (n.kind == TreeKind.Group) && (raw has_blended(w, node)));
+        bool:apart = (((s.blend != 0i64) || s.isolate || clipped) && (!detached));
         o.folded = (faint && (!apart) && (o.mask < 0i64) && (o.clip < 0i64) && (raw paints_one(w, n, s)));
         faint = (faint && (!o.folded));
         if (faint || apart || (o.mask >= 0i64) || (o.clip >= 0i64)) {
@@ -1440,6 +1442,13 @@ func:enter_picture<H: SvgHooks> = NIL(SvgWork->:w, SvgLowering->:l, H->:hooks, T
         if (!(raw drawable(c.map))) { pass NIL; }
         drop clip_to_box(l, b, o.map);
         c.clips = 1i64;
+        // Neither does what is in a picture
+        if ((w.styles[w.tree[first].style].blend != 0i64) || (raw has_blended(w, first))) {
+            SvgDrawNode:k = PLAIN_NODE;
+            k.kind = SvgNodeKind.Layer;
+            discard(raw put_layer(@l.out, k));
+            c.layer = true;
+        }
         drop push_open(w, l, c);
         pass NIL;
     }

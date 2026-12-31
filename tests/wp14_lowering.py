@@ -114,6 +114,10 @@ TABLE = {
     MASK.format("") + R.format('mask="url(#m)"'): "Layer Path Mask Path EndMask PopLayer", MASK.format('width="0"') + R.format('mask="url(#m)"'): "Layer Path Mask EndMask PopLayer", R.format('mask="url(#none)"'): "Path",
     MASK.format("") + R.format('mask="url(#m)" transform="rotate(9)"'): "Layer Path Mask ClipPath Path PopClip EndMask PopLayer", MASK.format("") + CLIP.format('<circle r="5"/>') + R.format('mask="url(#m)" clip-path="url(#c)" opacity=".5"'):
         "ClipPath Layer Path Mask Path EndMask PopLayer PopClip",
+    # An element is cut and then put onto what is behind it. What is inside of a cut group sees nothing of that
+    CLIP.format('<circle r="5"/>') + R.format('clip-path="url(#c)" style="mix-blend-mode:multiply"'): "ClipPath Layer Path PopLayer PopClip",
+    CLIP.format('<circle r="5"/>') + '<g clip-path="url(#c)"><g>' + R.format('style="mix-blend-mode:multiply"') + "</g></g>": "ClipPath Layer Layer Path PopLayer PopLayer PopClip",
+    CLIP.format('<circle r="5"/>') + f'<g clip-path="url(#c)">{two}</g>' + R.format('style="mix-blend-mode:multiply"'): "ClipPath Path Path PopClip Layer Path PopLayer",
     f'<svg x="5" width="9" height="9">{two}</svg>': "ClipRect Path Path PopClip", f'<svg x="5" width="9" height="9" overflow="visible">{two}</svg>': "Path Path",
 }
 for (text, want), a in zip(TABLE.items(), compiled([svg(t) for t in TABLE], both=True)):

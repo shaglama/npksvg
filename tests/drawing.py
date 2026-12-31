@@ -78,14 +78,14 @@ def blended(mode: str, source: np.ndarray, back: np.ndarray) -> np.ndarray:
 
     def clipped(c):
         l, low, high = light(c), c.min(axis=-1, keepdims=True), c.max(axis=-1, keepdims=True)
-        c = np.where(low < 0, l + (c - l) * l / np.where(low < 0, l - low, 1), c)
-        return np.where(high > 1, l + (c - l) * (1 - l) / np.where(high > 1, high - l, 1), c)
+        c = np.where(low < 0, l + (c - l) * l / np.where(low < 0, np.maximum(l - low, 1e-12), 1), c)
+        return np.where(high > 1, l + (c - l) * (1 - l) / np.where(high > 1, np.maximum(high - l, 1e-12), 1), c)
 
     with_light = lambda c, l: clipped(c + l - light(c))
     spread = lambda c: c.max(axis=-1, keepdims=True) - c.min(axis=-1, keepdims=True)
     with_spread = lambda c, k: np.where(spread(c) > 0, (c - c.min(axis=-1, keepdims=True)) * k / np.maximum(spread(c), 1e-9), 0)
     if mode == "soft-light":
-        g = np.where(d <= 0.25, ((16 * d - 12) * d + 4) * d, np.sqrt(d))
+        g = np.where(d <= 0.25, ((16 * d - 12) * d + 4) * d, np.sqrt(np.maximum(d, 0)))
         mixed = np.where(s <= 0.5, d - (1 - 2 * s) * d * (1 - d), d + (2 * s - 1) * (g - d))
     else:
         mixed = {"multiply": lambda: s * d, "screen": lambda: screen(s, d), "overlay": lambda: hard(d, s), "darken": lambda: np.minimum(s, d), "lighten": lambda: np.maximum(s, d),

@@ -113,6 +113,7 @@ pub struct:TreeNode = {
     Box:clip;
     int64:context;              // the use or marker whose paints context-fill and context-stroke are, or -1
     bool:plain;                 // a group that only places what is in it: it has no style of its own
+    int64:blended;              // how many nodes there are up to this one that a blend mode puts onto what is behind them
 };
 
 // An element whose children are being placed.
@@ -1060,8 +1061,16 @@ func:add_tree = int64(SvgWork->:w, TreeNode:n) never fails {
         drop exceeded(w, n.element);
         pass 0i64;
     }
-    drop list_push(@w.tree, n);
+    TreeNode:own = n;
+    if (w.tree.count > 0i64) { own.blended = w.tree[w.tree.count - 1i64].blended; }
+    if ((!n.plain) && (w.styles[n.style].blend != 0i64)) { own.blended = own.blended + 1i64; }
+    drop list_push(@w.tree, own);
     pass w.tree.count - 1i64;
+};
+// Whether something inside of a node is put by a blend mode onto what is behind it.
+pub func:has_blended = bool(SvgWork->:w, int64:node) never fails {
+    int64:last = w.tree[node].last;
+    pass ((last > node) && (w.tree[last - 1i64].blended > w.tree[node].blended));
 };
 
 func:push_frame = NIL(SvgWork->:w, Frame:f) never fails {
@@ -1099,7 +1108,7 @@ pub func:open_view = NIL(SvgWork->:w, int64:element, int64:style, int64:outer, i
         w.tree[outer].clip = Box{ x0: x, y0: y, x1: x + width, y1: y + height };
     }
     int64:inner = raw add_tree(w, TreeNode{ kind: TreeKind.Group, element: element, style: style, last: 0i64, map: m, view_w: view_w, view_h: view_h, clipped: false, clip: NOWHERE,
-                                            context: context, plain: true });
+                                            context: context, plain: true, blended: 0i64 });
     drop push_frame(w, Frame{ next: w.xml.nodes[element].first, only: false, element: element, style: style, node: inner, outer: outer, view_w: view_w, view_h: view_h, via: -1i64,
                               context: context, clip: false });
     pass NIL;
@@ -1160,7 +1169,7 @@ func:visit = NIL(SvgWork->:w, int64:element, Frame:f) never fails {
     Affine:m = raw map_of(w, element, style, ATTR_TRANSFORM, f.view_w, f.view_h);
     if (!(raw drawable(m))) { pass NIL; }
     TreeNode:n = TreeNode{ kind: TreeKind.Group, element: element, style: style, last: 0i64, map: m, view_w: f.view_w, view_h: f.view_h, clipped: false, clip: NOWHERE,
-                           context: f.context, plain: false };
+                           context: f.context, plain: false, blended: 0i64 };
     pick (tag) {
         (TAG_PATH, TAG_RECT, TAG_CIRCLE, TAG_ELLIPSE, TAG_LINE, TAG_POLYLINE, TAG_POLYGON) { n.kind = TreeKind.Shape; },
         (TAG_TEXT) { n.kind = TreeKind.Text; },
@@ -1195,7 +1204,7 @@ func:visit = NIL(SvgWork->:w, int64:element, Frame:f) never fails {
         int64:x = raw length_attribute(w, element, ATTR_X, style, f.view_w, 0i64);
         int64:y = raw length_attribute(w, element, ATTR_Y, style, f.view_h, 0i64);
         int64:inner = raw add_tree(w, TreeNode{ kind: TreeKind.Group, element: element, style: style, last: 0i64, map: raw shifted(x, y), view_w: f.view_w, view_h: f.view_h, clipped: false,
-                                                clip: NOWHERE, context: node, plain: true });
+                                                clip: NOWHERE, context: node, plain: true, blended: 0i64 });
         g.next = target;
         g.only = true;
         g.node = inner;
@@ -1253,7 +1262,7 @@ pub func:expand_detached = int64(SvgWork->:w, int64:element, int64:view_w, int64
     int64:style = raw style_in_document(w, element);
     int64:base = w.frame_count;
     int64:node = raw add_tree(w, TreeNode{ kind: TreeKind.Group, element: element, style: style, last: 0i64, map: IDENTITY, view_w: view_w, view_h: view_h, clipped: false, clip: NOWHERE,
-                                           context: context, plain: false });
+                                           context: context, plain: false, blended: 0i64 });
     if (w.status.code != SvgError.None) { pass 0i64; }
     w.tree[node].last = node + 1i64;
     drop push_frame(w, Frame{ next: w.xml.nodes[element].first, only: false, element: element, style: style, node: node, outer: -1i64, view_w: view_w, view_h: view_h, via: -1i64, context: context,
@@ -1336,7 +1345,7 @@ pub func:resolve_svg_tree_and_expand_use = bool(SvgWork->:w, int64:doc, Span:id)
     Affine:m = raw root_map(w, root, style, v);
     if ((!w.styles[style].shown) || (!(raw drawable(m))) || (!(raw conditions_hold(w, root)))) { first = -1i64; m = IDENTITY; }
     int64:node = raw add_tree(w, TreeNode{ kind: TreeKind.Group, element: root, style: style, last: 0i64, map: m, view_w: v.box.w, view_h: v.box.h, clipped: false, clip: NOWHERE,
-                                           context: -1i64, plain: false });
+                                           context: -1i64, plain: false, blended: 0i64 });
     if (w.status.code != SvgError.None) { pass true; }
     w.tree[node].last = node + 1i64;
     w.frame_count = 0i64;
