@@ -1,0 +1,1274 @@
+mod:cascade_defs;
+
+// From the elements of a document to what is drawn: the style of each element, and a tree in which every use, symbol, switch and nested svg is
+// resolved. It is made without recursion, and nothing that a file can say makes it longer than SvgBudget allows.
+use "../contracts/compiled_ir.npk".*;
+use "../contracts/svg_types.npk".*;
+use "../geom/affine.npk".*;
+use "../geom/fixed_math.npk".*;
+use "../geom/viewbox_affine.npk".*;
+use "../xml/names.npk".*;
+use "../xml/svgz_inflate.npk".{TextStore, text_store};
+use "../xml/xml_tokenizer.npk".*;
+use "./css_color_vars.npk".*;
+use "./css_rules.npk".*;
+
+#[derive(Copy)]
+pub enum:PaintKind = {
+    None;
+    Slot;
+    Url;            // the gradient or pattern `node`, or if that is none, `slot`
+    ContextFill;    // what the use or the marker around it is filled with
+    ContextStroke;
+};
+
+#[derive(Copy)]
+pub struct:Paint = { PaintKind:kind; int64:slot; int64:node; };     // -1 for no slot and for a node that isn't there
+
+pub fixed Paint:NO_PAINT = Paint{ kind: PaintKind.None, slot: -1i64, node: -1i64 };
+
+pub fixed int64:NO_REFERENCE = -1i64;
+pub fixed int64:BAD_REFERENCE = -2i64;          // to something that isn't there
+
+#[derive(Copy)]
+pub enum:TextAnchor = { Start; Middle; End; };
+
+#[derive(Copy)]
+pub enum:FontStyle = { Normal; Italic; Oblique; };
+
+// What an element looks like, after everything that says something about it
+#[derive(Copy)]
+pub struct:Style = {
+    int64:color;                // a slot
+    bool:unseen;
+    bool:shown;                 // false for display: none
+    int64:opacity;              // with 16 fractional bits, like all of these
+    Paint:fill;
+    int64:fill_opacity;
+    bool:fill_even_odd;
+    Paint:stroke;
+    int64:stroke_opacity;
+    Length:stroke_width;
+    LineCap:cap;
+    LineJoin:join;
+    int64:miter;
+    int64:dash_from;            // in SvgWork.dashes
+    int64:dash_count;
+    Length:dash_offset;
+    bool:non_scaling;
+    int64:paint_order;          // three digits: what is painted first, second and last. 1 is the fill, 2 the stroke, 3 the markers
+    int64:clip_path;            // an element, NO_REFERENCE or BAD_REFERENCE
+    bool:clip_even_odd;
+    int64:mask;
+    bool:mask_alpha;
+    int64:marker_start;
+    int64:marker_mid;
+    int64:marker_end;
+    int64:stop_color;           // a slot
+    int64:stop_opacity;
+    bool:overflow_set;
+    bool:overflow_visible;
+    Span:family;
+    int64:font_size;            // a length
+    int64:font_weight;
+    FontStyle:font_style;
+    int64:font_stretch;         // percent
+    bool:small_caps;
+    TextAnchor:anchor;
+    int64:letter_spacing;
+    int64:word_spacing;
+    int64:baseline_shift;       // upward, of this element alone
+    bool:preserve_space;
+    bool:right_to_left;
+    int64:decoration;           // 1 underline, 2 overline, 4 line-through
+    Span:transform;             // in a style sheet or style attribute
+    Span:origin;
+};
+
+#[derive(Copy)]
+struct:ElementRules = {
+    int64:matched; int64:matched_count;     // rules in StyleSheet.matched
+    int64:decls; int64:decl_count;          // of the style attribute
+    int64:parent_style; int64:style;        // the last that was computed
+};
+
+#[derive(Copy)]
+pub struct:SvgDoc = { int64:root; int64:to; int64:ids; int64:id_count; };      // its elements, and where its ids are
+
+#[derive(Copy)]
+pub enum:TreeKind = { Group; Shape; Text; Image; };
+
+#[derive(Copy)]
+pub struct:TreeNode = {
+    TreeKind:kind;
+    int64:element;
+    int64:style;
+    int64:last;                 // behind everything that is in it
+    Affine:map;                 // from its units to those of the node around it
+    int64:view_w; int64:view_h; // what percentages refer to
+    bool:clipped;               // it shows only what is in `clip`, which is in its units
+    Box:clip;
+    int64:context;              // the use or marker whose paints context-fill and context-stroke are, or -1
+    bool:plain;                 // a group that only places what is in it: it has no style of its own
+};
+
+// An element whose children are being placed.
+#[derive(Copy)]
+struct:Frame = {
+    int64:next;                 // child, or -1
+    bool:only;                  // and no other one
+    int64:element;
+    int64:style;
+    int64:node;                 // of the tree
+    int64:outer;                // another one that ends with it, or -1
+    int64:view_w; int64:view_h;
+    int64:via;                  // the use whose target `next` is, or -1
+    int64:context;
+};
+
+// Everything that a compile works with, and that is used again by the next one.
+pub struct:SvgWork = {
+    SvgBudget:budget;
+    SvgStatus:status;
+    TextStore:text;
+    XmlTree:xml;
+    StyleSheet:css;
+    PaintSlots:paints;
+    List<ElementRules>:rules;   // one for each node of xml
+    List<SvgDoc>:docs;
+    List<int64>:ids;            // elements with an id, in the order of these
+    List<int64>:spare;
+    List<Style>:styles;
+    List<Length>:dashes;
+    List<TreeNode>:tree;
+    List<Frame>:frames;
+    int64:frame_count;
+    List<int64>:way;            // to the element of SvgCompileOptions.root_id
+    int64:features;
+    buffer:lang;
+    int64:lang_len;
+};
+
+fixed Paint:BLACK = Paint{ kind: PaintKind.Slot, slot: 1i64, node: -1i64 };
+fixed Style:INITIAL = Style{
+    color: 0i64, unseen: false, shown: true, opacity: 65536i64, fill: BLACK, fill_opacity: 65536i64, fill_even_odd: false,
+    stroke: NO_PAINT, stroke_opacity: 65536i64, stroke_width: Length{ ok: true, kind: LengthUnit.User, v: 16777216i64 }, cap: LineCap.Butt, join: LineJoin.Miter,
+    miter: 262144i64, dash_from: 0i64, dash_count: 0i64, dash_offset: Length{ ok: true, kind: LengthUnit.User, v: 0i64 }, non_scaling: false, paint_order: 123i64,
+    clip_path: -1i64, clip_even_odd: false, mask: -1i64, mask_alpha: false, marker_start: -1i64, marker_mid: -1i64, marker_end: -1i64,
+    stop_color: 1i64, stop_opacity: 65536i64, overflow_set: false, overflow_visible: false, family: Span{ from: 0i64, to: 0i64 }, font_size: 268435456i64, font_weight: 400i64,
+    font_style: FontStyle.Normal, font_stretch: 100i64, small_caps: false, anchor: TextAnchor.Start, letter_spacing: 0i64, word_spacing: 0i64, baseline_shift: 0i64,
+    preserve_space: false, right_to_left: false, decoration: 0i64, transform: Span{ from: 0i64, to: 0i64 }, origin: Span{ from: 0i64, to: 0i64 } };
+
+pub func:svg_work = SvgWork(SvgBudget:b, fixed uint8[]:lang) never fails {
+    PaintSlots:paints = raw paint_slots();
+    // INITIAL names these two
+    discard(raw special_slot(@paints, SvgSlotKind.CurrentColor));
+    discard(raw literal_slot(@paints, 4278190080u32));
+    List<Style>:styles = raw list_init::<Style>(16i64);
+    drop list_push(@styles, INITIAL);
+    buffer:said = buffer_new(lang.len);
+    int64:i = 0i64;
+    while (i < lang.len) decreases (lang.len - i) { said[i] = lang[i]; i = i + 1i64; }
+    pass SvgWork{
+        budget: b, status: SVG_FINE, text: raw text_store(), xml: raw xml_tree(), css: raw style_sheet(b), paints: move(paints), rules: raw list_init::<ElementRules>(64i64),
+        docs: raw list_init::<SvgDoc>(1i64), ids: raw list_init::<int64>(16i64), spare: raw list_init::<int64>(16i64), styles: move(styles), dashes: raw list_init::<Length>(4i64),
+        tree: raw list_init::<TreeNode>(32i64), frames: raw list_init::<Frame>(16i64), frame_count: 0i64, way: raw list_init::<int64>(4i64), features: 0i64,
+        lang: move(said), lang_len: lang.len };
+};
+
+// The first thing that goes wrong is what is said in the end.
+pub func:refuse = NIL(SvgWork->:w, SvgError:code, int64:at) never fails {
+    if (w.status.code == SvgError.None) { w.status = SvgStatus{ code: code, at: at }; }
+    pass NIL;
+};
+
+pub func:exceeded = NIL(SvgWork->:w, int64:element) never fails {
+    drop refuse(w, SvgError.BudgetExceeded, is ((element >= 0i64) && (element < w.xml.nodes.count)) : w.xml.nodes[element].at : 0i64);
+    pass NIL;
+};
+
+// --- Ids
+
+// -1, 0 or 1 for the texts of two attributes.
+func:compared = int64(fixed uint8[]:b, XmlAttr:p, XmlAttr:q) never fails {
+    int64:i = 0i64;
+    while (p.from + i < p.to) decreases (p.to - (p.from + i)) {
+        if (q.from + i >= q.to) { pass 1i64; }
+        if (b[p.from + i] != b[q.from + i]) { pass (is (b[p.from + i] < b[q.from + i]) : -1i64 : 1i64); }
+        i = i + 1i64;
+    }
+    pass (is (q.from + i < q.to) : -1i64 : 0i64);
+};
+
+func:id_attr = XmlAttr(XmlTree->:x, int64:node) never fails {
+    int64:a = raw attribute_of(x, node, ATTR_ID);
+    if (a < 0i64) { pass XmlAttr{ name: 0i64, from: 0i64, to: 0i64 }; }
+    pass x.attrs[a];
+};
+
+// Sorts ids[first...] by their text, and equal ones by their place in the document.
+func:sort_ids = NIL(fixed uint8[]:b, XmlTree->:x, List<int64>->:ids, List<int64>->:spare, int64:first) never fails {
+    int64:n = ids.count;
+    while (spare.count < n) decreases (n - spare.count) { drop list_push(spare, 0i64); }
+    int64:run = 1i64;
+    while (run < n - first) decreases (n - run) {
+        int64:at = first;
+        while (at < n) decreases (n - at) {
+            int64:middle = raw min64(at + run, n);
+            int64:stop = raw min64(at + (2i64 * run), n);
+            int64:p = at;
+            int64:q = middle;
+            int64:to = at;
+            while (to < stop) decreases (stop - to) {
+                bool:left = (p < middle);
+                if (left && (q < stop)) { left = ((raw compared(b, raw id_attr(x, (<-ids)[p]), raw id_attr(x, (<-ids)[q]))) <= 0i64); }
+                if (left) {
+                    (<-spare)[to] = (<-ids)[p];
+                    p = p + 1i64;
+                } else {
+                    (<-spare)[to] = (<-ids)[q];
+                    q = q + 1i64;
+                }
+                to = to + 1i64;
+            }
+            at = stop;
+        }
+        at = first;
+        while (at < n) decreases (n - at) { (<-ids)[at] = (<-spare)[at]; at = at + 1i64; }
+        run = run * 2i64;
+    }
+    pass NIL;
+};
+
+// The first element of a document whose id is text[from...to], or BAD_REFERENCE.
+pub func:element_named = int64(SvgWork->:w, int64:doc, int64:from, int64:to) never fails {
+    SvgDoc:d = w.docs[doc];
+    XmlAttr:want = XmlAttr{ name: 0i64, from: from, to: to };
+    int64:low = d.ids;
+    int64:high = d.ids + d.id_count;
+    while (low < high) decreases (high - low) {
+        int64:middle = (low + high) >> 1i64;
+        if ((raw compared(w.text.bytes[0i64...w.text.used], raw id_attr(@w.xml, w.ids[middle]), want)) < 0i64) { low = middle + 1i64; } else { high = middle; }
+    }
+    if (low < d.ids + d.id_count) {
+        if ((raw compared(w.text.bytes[0i64...w.text.used], raw id_attr(@w.xml, w.ids[low]), want)) == 0i64) { pass w.ids[low]; }
+    }
+    pass BAD_REFERENCE;
+};
+
+pub func:doc_of = int64(SvgWork->:w, int64:element) never fails {
+    int64:i = w.docs.count;
+    while (i > 0i64) decreases i {
+        i = i - 1i64;
+        if (w.docs[i].root <= element) { pass i; }
+    }
+    pass 0i64;
+};
+
+// --- Reading a document
+
+// Reads text[from...], which is already in w.text, as one more document: its elements, ids and style sheets, and which rules each element matches.
+pub func:open_document = int64(SvgWork->:w, int64:from) never fails {
+    int64:first = w.xml.nodes.count;
+    int64:to = w.text.used;
+    drop parse_hardened_svg_xml(w.text.bytes[0i64...to], from, @w.xml, w.budget);
+    if (w.xml.status.code != SvgError.None) {
+        drop refuse(w, w.xml.status.code, w.xml.status.at);
+        pass -1i64;
+    }
+    int64:n = w.xml.nodes.count;
+    int64:ids = w.ids.count;
+    drop begin_rules(@w.css);
+    int64:i = first;
+    while (i < n) decreases (n - i) {
+        int64:tag = w.xml.nodes[i].tag;
+        if (tag != TEXT_NODE) {
+            if ((raw id_attr(@w.xml, i)).name != 0i64) { drop list_push(@w.ids, i); }
+            if (tag == TAG_STYLE) { drop read_style_element(w, i); }
+        }
+        i = i + 1i64;
+    }
+    drop sort_ids(w.text.bytes[0i64...to], @w.xml, @w.ids, @w.spare, ids);
+    drop index_rules(@w.css);
+    w.css.path_count = 0i64;
+    i = first;
+    while (i < n) decreases (n - i) {
+        ElementRules:r = ElementRules{ matched: w.css.matched.count, matched_count: 0i64, decls: w.css.decls.count, decl_count: 0i64, parent_style: -1i64, style: -1i64 };
+        if (w.xml.nodes[i].tag != TEXT_NODE) {
+            drop enter_element(@w.xml, @w.css, i);
+            drop match_element(w.text.bytes[0i64...to], @w.xml, @w.css, i);
+            r.matched_count = w.css.matched.count - r.matched;
+            int64:a = raw attribute_of(@w.xml, i, ATTR_STYLE);
+            if (a >= 0i64) {
+                XmlAttr:v = w.xml.attrs[a];
+                drop parse_inline_style_decls(w.text.bytes[0i64...to], v.from, v.to, @w.css);
+                r.decl_count = w.css.decls.count - r.decls;
+            }
+        }
+        drop list_push(@w.rules, r);
+        i = i + 1i64;
+    }
+    if (w.css.full) { drop exceeded(w, -1i64); }
+    if (w.css.own_variables) { w.features = w.features | SVG_HAS_OWN_VARIABLES; }
+    drop list_push(@w.docs, SvgDoc{ root: first, to: n, ids: ids, id_count: w.ids.count - ids });
+    pass w.docs.count - 1i64;
+};
+
+func:read_style_element = NIL(SvgWork->:w, int64:node) never fails {
+    int64:to = w.text.used;
+    int64:a = raw attribute_of(@w.xml, node, ATTR_TYPE);
+    if (a >= 0i64) {
+        Span:t = raw trimmed(w.text.bytes[0i64...to], w.xml.attrs[a].from, w.xml.attrs[a].to);
+        if ((t.from < t.to) && (!(raw is_word(w.text.bytes[0i64...to], t, "text/css")))) { pass NIL; }
+    }
+    int64:child = w.xml.nodes[node].first;
+    while (child >= 0i64) decreases (w.xml.nodes.count - child) {
+        XmlNode:n = w.xml.nodes[child];
+        if (n.tag == TEXT_NODE) { drop parse_style_sheet(w.text.bytes[0i64...to], n.from, n.to, @w.css); }
+        child = n.next;
+    }
+    pass NIL;
+};
+
+// --- Styles
+
+func:inherited = bool(int64:name) pure never fails {
+    pick (name) {
+        (ATTR_OPACITY, ATTR_CLIP_PATH, ATTR_MASK, ATTR_DISPLAY, ATTR_OVERFLOW, ATTR_STOP_COLOR, ATTR_STOP_OPACITY, ATTR_VECTOR_EFFECT, ATTR_MASK_TYPE, ATTR_BASELINE_SHIFT,
+         ATTR_TEXT_DECORATION, ATTR_TRANSFORM, ATTR_TRANSFORM_ORIGIN) { pass false; },
+        (*) { pass true; }
+    }
+};
+
+// Gives s one property of another style.
+func:take = NIL(Style->:s, Style:p, int64:name) never fails {
+    pick (name) {
+        (ATTR_COLOR)             { s.color = p.color; },
+        (ATTR_DISPLAY)           { s.shown = p.shown; },
+        (ATTR_VISIBILITY)        { s.unseen = p.unseen; },
+        (ATTR_OPACITY)           { s.opacity = p.opacity; },
+        (ATTR_FILL)              { s.fill = p.fill; },
+        (ATTR_FILL_OPACITY)      { s.fill_opacity = p.fill_opacity; },
+        (ATTR_FILL_RULE)         { s.fill_even_odd = p.fill_even_odd; },
+        (ATTR_STROKE)            { s.stroke = p.stroke; },
+        (ATTR_STROKE_WIDTH)      { s.stroke_width = p.stroke_width; },
+        (ATTR_STROKE_LINECAP)    { s.cap = p.cap; },
+        (ATTR_STROKE_LINEJOIN)   { s.join = p.join; },
+        (ATTR_STROKE_MITERLIMIT) { s.miter = p.miter; },
+        (ATTR_STROKE_DASHARRAY)  { s.dash_from = p.dash_from; s.dash_count = p.dash_count; },
+        (ATTR_STROKE_DASHOFFSET) { s.dash_offset = p.dash_offset; },
+        (ATTR_STROKE_OPACITY)    { s.stroke_opacity = p.stroke_opacity; },
+        (ATTR_PAINT_ORDER)       { s.paint_order = p.paint_order; },
+        (ATTR_VECTOR_EFFECT)     { s.non_scaling = p.non_scaling; },
+        (ATTR_CLIP_PATH)         { s.clip_path = p.clip_path; },
+        (ATTR_CLIP_RULE)         { s.clip_even_odd = p.clip_even_odd; },
+        (ATTR_MASK)              { s.mask = p.mask; },
+        (ATTR_MASK_TYPE)         { s.mask_alpha = p.mask_alpha; },
+        (ATTR_MARKER_START)      { s.marker_start = p.marker_start; },
+        (ATTR_MARKER_MID)        { s.marker_mid = p.marker_mid; },
+        (ATTR_MARKER_END)        { s.marker_end = p.marker_end; },
+        (ATTR_MARKER)            { s.marker_start = p.marker_start; s.marker_mid = p.marker_mid; s.marker_end = p.marker_end; },
+        (ATTR_STOP_COLOR)        { s.stop_color = p.stop_color; },
+        (ATTR_STOP_OPACITY)      { s.stop_opacity = p.stop_opacity; },
+        (ATTR_OVERFLOW)          { s.overflow_set = p.overflow_set; s.overflow_visible = p.overflow_visible; },
+        (ATTR_FONT_FAMILY)       { s.family = p.family; },
+        (ATTR_FONT_SIZE)         { s.font_size = p.font_size; },
+        (ATTR_FONT_WEIGHT)       { s.font_weight = p.font_weight; },
+        (ATTR_FONT_STYLE)        { s.font_style = p.font_style; },
+        (ATTR_FONT_STRETCH)      { s.font_stretch = p.font_stretch; },
+        (ATTR_FONT_VARIANT)      { s.small_caps = p.small_caps; },
+        (ATTR_TEXT_ANCHOR)       { s.anchor = p.anchor; },
+        (ATTR_LETTER_SPACING)    { s.letter_spacing = p.letter_spacing; },
+        (ATTR_WORD_SPACING)      { s.word_spacing = p.word_spacing; },
+        (ATTR_BASELINE_SHIFT)    { s.baseline_shift = p.baseline_shift; },
+        (ATTR_TEXT_DECORATION)   { s.decoration = p.decoration; },
+        (ATTR_DIRECTION)         { s.right_to_left = p.right_to_left; },
+        (ATTR_WHITE_SPACE)       { s.preserve_space = p.preserve_space; },
+        (ATTR_TRANSFORM)         { s.transform = p.transform; },
+        (ATTR_TRANSFORM_ORIGIN)  { s.origin = p.origin; },
+        (*)                      { }
+    }
+    pass NIL;
+};
+
+#[derive(Copy)]
+struct:Url = { bool:ok; Span:id; Span:rest; bool:outside; };     // what is in the brackets behind #, and what is behind them
+
+// url(#id), with quotes or without.
+func:url_at = Url(fixed uint8[]:b, Span:s) never fails {
+    Url:no = Url{ ok: false, id: s, rest: s, outside: false };
+    if (!(raw begins(b, s.from, s.to, "url("))) { pass no; }
+    int64:close = s.from + 4i64;
+    uint8:quote = 0u8;
+    while (close < s.to) decreases (s.to - close) {
+        uint8:c = b[close];
+        if (quote != 0u8) { if (c == quote) { quote = 0u8; } }
+        else if ((c == 34u8) || (c == 39u8)) { quote = c; }
+        else if (c == 41u8) { break; }
+        close = close + 1i64;
+    }
+    if (close >= s.to) { pass no; }
+    Span:t = raw trimmed(b, s.from + 4i64, close);
+    if (t.to - t.from >= 2i64) { if (((b[t.from] == 34u8) || (b[t.from] == 39u8)) && (b[t.to - 1i64] == b[t.from])) { t = raw trimmed(b, t.from + 1i64, t.to - 1i64); } }
+    Url:u = Url{ ok: true, id: t, rest: raw trimmed(b, close + 1i64, s.to), outside: true };
+    if (t.from < t.to) {
+        if (b[t.from] == 35u8) {
+            u.id.from = t.from + 1i64;
+            u.outside = false;
+        }
+    }
+    pass u;
+};
+
+// none or url(#id): an element that has one of two tags, NO_REFERENCE or BAD_REFERENCE. -3 for anything else.
+func:reference_of = int64(SvgWork->:w, int64:doc, Span:v, int64:tag) never fails {
+    if (raw is_word(w.text.bytes[0i64...w.text.used], v, "none")) { pass NO_REFERENCE; }
+    Url:u = raw url_at(w.text.bytes[0i64...w.text.used], v);
+    if (!u.ok) { pass -3i64; }
+    if (u.outside) {
+        w.features = w.features | SVG_HAS_EXTERNAL;
+        pass BAD_REFERENCE;
+    }
+    int64:n = raw element_named(w, doc, u.id.from, u.id.to);
+    if (n < 0i64) { pass n; }
+    pass (is (w.xml.nodes[n].tag == tag) : n : BAD_REFERENCE);
+};
+
+func:paint_of = Paint(SvgWork->:w, int64:doc, Span:v, Paint:before, Paint:parents) never fails {
+    int64:to = w.text.used;
+    if (raw is_word(w.text.bytes[0i64...to], v, "none")) { pass NO_PAINT; }
+    if (raw is_word(w.text.bytes[0i64...to], v, "context-fill")) { pass Paint{ kind: PaintKind.ContextFill, slot: -1i64, node: -1i64 }; }
+    if (raw is_word(w.text.bytes[0i64...to], v, "context-stroke")) { pass Paint{ kind: PaintKind.ContextStroke, slot: -1i64, node: -1i64 }; }
+    Url:u = raw url_at(w.text.bytes[0i64...to], v);
+    if (!u.ok) {
+        // What a variable without a value is
+        int64:otherwise = is (parents.kind == PaintKind.Slot) : parents.slot : raw special_slot(@w.paints, SvgSlotKind.None);
+        int64:slot = raw parse_svg_color_or_slot(w.text.bytes[0i64...to], v.from, v.to, @w.paints, otherwise);
+        pass (is (slot < 0i64) : before : Paint{ kind: PaintKind.Slot, slot: slot, node: -1i64 });
+    }
+    Paint:p = Paint{ kind: PaintKind.Url, slot: -1i64, node: BAD_REFERENCE };
+    if (u.rest.from < u.rest.to) {
+        if (raw is_word(w.text.bytes[0i64...to], u.rest, "none")) { p.slot = raw special_slot(@w.paints, SvgSlotKind.None); }
+        else {
+            p.slot = raw parse_svg_color_or_slot(w.text.bytes[0i64...to], u.rest.from, u.rest.to, @w.paints, -1i64);
+        }
+    }
+    if (u.outside) { w.features = w.features | SVG_HAS_EXTERNAL; }
+    else {
+        int64:n = raw element_named(w, doc, u.id.from, u.id.to);
+        if (n >= 0i64) {
+            int64:tag = w.xml.nodes[n].tag;
+            if ((tag == TAG_LINEAR_GRADIENT) || (tag == TAG_RADIAL_GRADIENT) || (tag == TAG_PATTERN)) { p.node = n; }
+        }
+    }
+    pass p;
+};
+
+// A whole number in b[from...to] and nothing else, or -1.
+func:whole_number = int64(fixed uint8[]:b, Span:s) never fails {
+    if ((s.to - s.from < 1i64) || (s.to - s.from > 9i64)) { pass -1i64; }
+    int64:v = 0i64;
+    int64:i = s.from;
+    while (i < s.to) decreases (s.to - i) {
+        if ((b[i] < 48u8) || (b[i] > 57u8)) { pass -1i64; }
+        v = (v * 10i64) + ((b[i] - 48u8) => int64);
+        i = i + 1i64;
+    }
+    pass v;
+};
+
+func:past_comma = int64(fixed uint8[]:b, int64:from, int64:to) never fails {
+    int64:i = (raw trimmed(b, from, to)).from;
+    if (i < to) { if (b[i] == 44u8) { i = (raw trimmed(b, i + 1i64, to)).from; } }
+    pass i;
+};
+
+// Reads a list of lengths into w.dashes. How many, or -1 for a list with an error or a negative one.
+func:read_dashes = int64(SvgWork->:w, Span:v) never fails {
+    int64:to = w.text.used;
+    int64:first = w.dashes.count;
+    int64:i = v.from;
+    while (i < v.to) decreases (v.to - i) {
+        LengthAt:l = raw length_at(w.text.bytes[0i64...to], i, v.to);
+        if ((!l.length.ok) || (l.length.v < 0i64) || (l.next <= i)) { pass -1i64; }
+        drop list_push(@w.dashes, l.length);
+        i = raw past_comma(w.text.bytes[0i64...to], l.next, v.to);
+    }
+    pass w.dashes.count - first;
+};
+
+func:paint_order_of = int64(fixed uint8[]:b, Span:v) never fails {
+    if (raw is_word(b, v, "normal")) { pass 123i64; }
+    int64:order = 0i64;
+    bool[4]:seen = [false, false, false, false];
+    int64:i = v.from;
+    while (i < v.to) decreases (v.to - i) {
+        int64:stop = i;
+        while (stop < v.to) decreases (v.to - stop) {
+            if ((b[stop] == 32u8) || (b[stop] == 9u8) || (b[stop] == 10u8) || (b[stop] == 13u8)) { break; }
+            stop = stop + 1i64;
+        }
+        if (stop > i) {
+            Span:s = Span{ from: i, to: stop };
+            int64:k = is (raw is_word(b, s, "fill")) : 1i64 : (is (raw is_word(b, s, "stroke")) : 2i64 : (is (raw is_word(b, s, "markers")) : 3i64 : 0i64));
+            if (k == 0i64) { pass 0i64; }
+            if (seen[k]) { pass 0i64; }
+            seen[k] = true;
+            order = (order * 10i64) + k;
+        }
+        i = stop + 1i64;
+    }
+    int64:k = 1i64;
+    while (k < 4i64) decreases (4i64 - k) { if (!seen[k]) { order = (order * 10i64) + k; } k = k + 1i64; }
+    pass order;
+};
+
+func:font_size_of = int64(fixed uint8[]:b, Span:v, int64:before, int64:parents) never fails {
+    // Of sixteen, in thousandths
+    int64:k = is (raw is_word(b, v, "medium")) : 1000i64 : (is (raw is_word(b, v, "small")) : 889i64 : (is (raw is_word(b, v, "large")) : 1200i64 : (is (raw is_word(b, v, "x-small")) : 750i64 :
+              (is (raw is_word(b, v, "x-large")) : 1500i64 : (is (raw is_word(b, v, "xx-small")) : 600i64 : (is (raw is_word(b, v, "xx-large")) : 2000i64 : 0i64))))));
+    if (k > 0i64) { pass 268435i64 * k; }
+    if (raw is_word(b, v, "larger")) { pass (raw mul_div_round(parents, 6i64, 5i64)); }
+    if (raw is_word(b, v, "smaller")) { pass (raw mul_div_round(parents, 5i64, 6i64)); }
+    Length:l = raw parse_svg_length(b, v.from, v.to);
+    if ((!l.ok) || (l.v < 0i64)) { pass before; }
+    pass (raw length_in(l, parents, parents));
+};
+
+func:font_weight_of = int64(fixed uint8[]:b, Span:v, int64:before, int64:parents) never fails {
+    if (raw is_word(b, v, "normal")) { pass 400i64; }
+    if (raw is_word(b, v, "bold")) { pass 700i64; }
+    if (raw is_word(b, v, "bolder")) { pass (is (parents < 350i64) : 400i64 : (is (parents < 550i64) : 700i64 : 900i64)); }
+    if (raw is_word(b, v, "lighter")) { pass (is (parents < 550i64) : 100i64 : (is (parents < 750i64) : 400i64 : 700i64)); }
+    int64:n = raw whole_number(b, v);
+    pass (is ((n >= 1i64) && (n <= 1000i64)) : n : before);
+};
+
+func:font_stretch_of = int64(fixed uint8[]:b, Span:v, int64:before) never fails {
+    if (raw is_word(b, v, "normal")) { pass 100i64; }
+    if (raw is_word(b, v, "ultra-condensed")) { pass 50i64; }
+    if (raw is_word(b, v, "extra-condensed")) { pass 62i64; }
+    if ((raw is_word(b, v, "condensed")) || (raw is_word(b, v, "narrower"))) { pass 75i64; }
+    if (raw is_word(b, v, "semi-condensed")) { pass 87i64; }
+    if (raw is_word(b, v, "semi-expanded")) { pass 112i64; }
+    if ((raw is_word(b, v, "expanded")) || (raw is_word(b, v, "wider"))) { pass 125i64; }
+    if (raw is_word(b, v, "extra-expanded")) { pass 150i64; }
+    if (raw is_word(b, v, "ultra-expanded")) { pass 200i64; }
+    pass before;
+};
+
+func:decoration_of = int64(fixed uint8[]:b, Span:v) never fails {
+    int64:d = 0i64;
+    int64:i = v.from;
+    while (i < v.to) decreases (v.to - i) {
+        if (raw begins(b, i, v.to, "underline")) { d = d | 1i64; }
+        if (raw begins(b, i, v.to, "overline")) { d = d | 2i64; }
+        if (raw begins(b, i, v.to, "line-through")) { d = d | 4i64; }
+        i = i + 1i64;
+    }
+    pass d;
+};
+
+// font: style, variant and weight in any order, then the size, the height of lines, and the family.
+func:read_font = NIL(fixed uint8[]:b, Span:v, Style->:s, Style:p) never fails {
+    Style:n = <-s;
+    n.font_style = FontStyle.Normal;
+    n.font_weight = 400i64;
+    n.small_caps = false;
+    n.font_stretch = 100i64;
+    int64:i = v.from;
+    while (i < v.to) decreases (v.to - i) {
+        int64:stop = i;
+        while (stop < v.to) decreases (v.to - stop) {
+            if ((b[stop] == 32u8) || (b[stop] == 9u8) || (b[stop] == 10u8) || (b[stop] == 13u8) || (b[stop] == 47u8)) { break; }
+            stop = stop + 1i64;
+        }
+        Span:t = Span{ from: i, to: stop };
+        int64:weight = raw font_weight_of(b, t, -1i64, p.font_weight);
+        int64:size = raw font_size_of(b, t, -1i64, p.font_size);
+        if (raw is_word(b, t, "normal")) { }
+        else if (raw is_word(b, t, "italic")) { n.font_style = FontStyle.Italic; }
+        else if (raw is_word(b, t, "oblique")) { n.font_style = FontStyle.Oblique; }
+        else if (raw is_word(b, t, "small-caps")) { n.small_caps = true; }
+        else if (weight >= 0i64) { n.font_weight = weight; }
+        else if (size >= 0i64) {
+            n.font_size = size;
+            Span:rest = raw trimmed(b, stop, v.to);
+            if (rest.from < rest.to) {
+                if (b[rest.from] == 47u8) {
+                    // The height of a line means nothing here
+                    int64:k = (raw trimmed(b, rest.from + 1i64, v.to)).from;
+                    while (k < v.to) decreases (v.to - k) { if (b[k] == 32u8) { break; } k = k + 1i64; }
+                    rest = raw trimmed(b, k, v.to);
+                }
+            }
+            if (rest.from >= rest.to) { pass NIL; }
+            n.family = rest;
+            <-s = n;
+            pass NIL;
+        }
+        else { pass NIL; }
+        int64:next = (raw trimmed(b, stop, v.to)).from;
+        i = is (next > i) : next : v.to;
+    }
+    pass NIL;
+};
+
+func:part_or = int64(fixed uint8[]:b, Span:v, int64:before) never fails {
+    Part:q = raw parse_part(b, v.from, v.to);
+    pass (is (q.ok) : q.v : before);
+};
+
+func:spacing_of = int64(fixed uint8[]:b, Span:v, int64:before, int64:font_size) never fails {
+    if (raw is_word(b, v, "normal")) { pass 0i64; }
+    Length:l = raw parse_svg_length(b, v.from, v.to);
+    pass (is (l.ok) : raw length_in(l, font_size, font_size) : before);
+};
+
+// Gives s what a declaration says, unless that has an error. p is the style of the element around.
+func:apply_declaration = NIL(SvgWork->:w, Style->:s, Style:p, int64:doc, int64:name, int64:from, int64:to) never fails {
+    int64:used = w.text.used;
+    Span:v = raw trimmed(w.text.bytes[0i64...used], from, to);
+    if (v.from >= v.to) { pass NIL; }
+    uint8:c = w.text.bytes[v.from] | 32u8;
+    if ((c == 105u8) || (c == 117u8)) {
+        bool:unset = raw is_word(w.text.bytes[0i64...used], v, "unset");
+        if (raw is_word(w.text.bytes[0i64...used], v, "inherit") || (unset && (raw inherited(name)))) {
+            drop take(s, p, name);
+            pass NIL;
+        }
+        if (unset || (raw is_word(w.text.bytes[0i64...used], v, "initial"))) {
+            drop take(s, INITIAL, name);
+            pass NIL;
+        }
+    }
+    pick (name) {
+        (ATTR_COLOR) {
+            int64:slot = raw parse_svg_color_or_slot(w.text.bytes[0i64...used], v.from, v.to, @w.paints, p.color);
+            // Of itself, it is that of the element around
+            if (slot >= 0i64) { s.color = is (w.paints.slots[slot].kind == SvgSlotKind.CurrentColor) : p.color : slot; }
+        },
+        (ATTR_DISPLAY) { s.shown = (!(raw is_word(w.text.bytes[0i64...used], v, "none"))); },
+        (ATTR_VISIBILITY) {
+            if (raw is_word(w.text.bytes[0i64...used], v, "visible")) { s.unseen = false; }
+            else if ((raw is_word(w.text.bytes[0i64...used], v, "hidden")) || (raw is_word(w.text.bytes[0i64...used], v, "collapse"))) { s.unseen = true; }
+        },
+        (ATTR_OPACITY) { s.opacity = raw part_or(w.text.bytes[0i64...used], v, s.opacity); },
+        (ATTR_FILL) { s.fill = raw paint_of(w, doc, v, s.fill, p.fill); },
+        (ATTR_FILL_OPACITY) { s.fill_opacity = raw part_or(w.text.bytes[0i64...used], v, s.fill_opacity); },
+        (ATTR_FILL_RULE) {
+            if (raw is_word(w.text.bytes[0i64...used], v, "evenodd")) { s.fill_even_odd = true; }
+            else if (raw is_word(w.text.bytes[0i64...used], v, "nonzero")) { s.fill_even_odd = false; }
+        },
+        (ATTR_CLIP_RULE) {
+            if (raw is_word(w.text.bytes[0i64...used], v, "evenodd")) { s.clip_even_odd = true; }
+            else if (raw is_word(w.text.bytes[0i64...used], v, "nonzero")) { s.clip_even_odd = false; }
+        },
+        (ATTR_STROKE) { s.stroke = raw paint_of(w, doc, v, s.stroke, p.stroke); },
+        (ATTR_STROKE_OPACITY) { s.stroke_opacity = raw part_or(w.text.bytes[0i64...used], v, s.stroke_opacity); },
+        (ATTR_STROKE_WIDTH) {
+            Length:l = raw parse_svg_length(w.text.bytes[0i64...used], v.from, v.to);
+            if (l.ok && (l.v >= 0i64)) { s.stroke_width = l; }
+        },
+        (ATTR_STROKE_LINECAP) {
+            if (raw is_word(w.text.bytes[0i64...used], v, "butt")) { s.cap = LineCap.Butt; }
+            else if (raw is_word(w.text.bytes[0i64...used], v, "round")) { s.cap = LineCap.Round; }
+            else if (raw is_word(w.text.bytes[0i64...used], v, "square")) { s.cap = LineCap.Square; }
+        },
+        (ATTR_STROKE_LINEJOIN) {
+            if ((raw is_word(w.text.bytes[0i64...used], v, "miter")) || (raw is_word(w.text.bytes[0i64...used], v, "arcs"))) { s.join = LineJoin.Miter; }
+            else if (raw is_word(w.text.bytes[0i64...used], v, "miter-clip")) { s.join = LineJoin.MiterClip; }
+            else if (raw is_word(w.text.bytes[0i64...used], v, "round")) { s.join = LineJoin.Round; }
+            else if (raw is_word(w.text.bytes[0i64...used], v, "bevel")) { s.join = LineJoin.Bevel; }
+        },
+        (ATTR_STROKE_MITERLIMIT) {
+            Decimal:d = raw parse_decimal_fixed(w.text.bytes[0i64...used], v.from, v.to, 16i64);
+            if (d.ok && (d.next == v.to) && (d.value >= Q16)) { s.miter = raw min64(d.value, 64i64 * Q16); }
+        },
+        (ATTR_STROKE_DASHARRAY) {
+            if (raw is_word(w.text.bytes[0i64...used], v, "none")) { s.dash_count = 0i64; }
+            else {
+                int64:first = w.dashes.count;
+                int64:n = raw read_dashes(w, v);
+                if (n >= 0i64) {
+                    s.dash_from = first;
+                    s.dash_count = n;
+                }
+            }
+        },
+        (ATTR_STROKE_DASHOFFSET) {
+            Length:l = raw parse_svg_length(w.text.bytes[0i64...used], v.from, v.to);
+            if (l.ok) { s.dash_offset = l; }
+        },
+        (ATTR_PAINT_ORDER) {
+            int64:order = raw paint_order_of(w.text.bytes[0i64...used], v);
+            if (order > 0i64) { s.paint_order = order; }
+        },
+        (ATTR_VECTOR_EFFECT) {
+            s.non_scaling = raw is_word(w.text.bytes[0i64...used], v, "non-scaling-stroke");
+        },
+        (ATTR_CLIP_PATH) {
+            int64:n = raw reference_of(w, doc, v, TAG_CLIP_PATH);
+            if (n > -3i64) { s.clip_path = n; }
+        },
+        (ATTR_MASK) {
+            int64:n = raw reference_of(w, doc, v, TAG_MASK);
+            if (n > -3i64) { s.mask = n; }
+        },
+        (ATTR_MASK_TYPE) {
+            if (raw is_word(w.text.bytes[0i64...used], v, "alpha")) { s.mask_alpha = true; }
+            else if (raw is_word(w.text.bytes[0i64...used], v, "luminance")) { s.mask_alpha = false; }
+        },
+        (ATTR_MARKER, ATTR_MARKER_START, ATTR_MARKER_MID, ATTR_MARKER_END) {
+            int64:n = raw reference_of(w, doc, v, TAG_MARKER);
+            if (n > -3i64) {
+                if ((name == ATTR_MARKER) || (name == ATTR_MARKER_START)) { s.marker_start = n; }
+                if ((name == ATTR_MARKER) || (name == ATTR_MARKER_MID)) { s.marker_mid = n; }
+                if ((name == ATTR_MARKER) || (name == ATTR_MARKER_END)) { s.marker_end = n; }
+            }
+        },
+        (ATTR_STOP_COLOR) {
+            int64:slot = raw parse_svg_color_or_slot(w.text.bytes[0i64...used], v.from, v.to, @w.paints, INITIAL.stop_color);
+            if (slot >= 0i64) { s.stop_color = slot; }
+        },
+        (ATTR_STOP_OPACITY) { s.stop_opacity = raw part_or(w.text.bytes[0i64...used], v, s.stop_opacity); },
+        (ATTR_OVERFLOW) {
+            bool:visible = ((raw is_word(w.text.bytes[0i64...used], v, "visible")) || (raw is_word(w.text.bytes[0i64...used], v, "auto")));
+            if (visible || (raw is_word(w.text.bytes[0i64...used], v, "hidden")) || (raw is_word(w.text.bytes[0i64...used], v, "scroll")) || (raw is_word(w.text.bytes[0i64...used], v, "clip"))) {
+                s.overflow_set = true;
+                s.overflow_visible = visible;
+            }
+        },
+        (ATTR_FONT_FAMILY) { s.family = v; },
+        (ATTR_FONT_SIZE) { s.font_size = raw font_size_of(w.text.bytes[0i64...used], v, s.font_size, p.font_size); },
+        (ATTR_FONT_WEIGHT) { s.font_weight = raw font_weight_of(w.text.bytes[0i64...used], v, s.font_weight, p.font_weight); },
+        (ATTR_FONT_STYLE) {
+            if (raw is_word(w.text.bytes[0i64...used], v, "normal")) { s.font_style = FontStyle.Normal; }
+            else if (raw is_word(w.text.bytes[0i64...used], v, "italic")) { s.font_style = FontStyle.Italic; }
+            else if (raw begins(w.text.bytes[0i64...used], v.from, v.to, "oblique")) { s.font_style = FontStyle.Oblique; }
+        },
+        (ATTR_FONT_STRETCH) { s.font_stretch = raw font_stretch_of(w.text.bytes[0i64...used], v, s.font_stretch); },
+        (ATTR_FONT_VARIANT) { s.small_caps = raw is_word(w.text.bytes[0i64...used], v, "small-caps"); },
+        (ATTR_FONT) { drop read_font(w.text.bytes[0i64...used], v, s, p); },
+        (ATTR_TEXT_ANCHOR) {
+            if (raw is_word(w.text.bytes[0i64...used], v, "start")) { s.anchor = TextAnchor.Start; }
+            else if (raw is_word(w.text.bytes[0i64...used], v, "middle")) { s.anchor = TextAnchor.Middle; }
+            else if (raw is_word(w.text.bytes[0i64...used], v, "end")) { s.anchor = TextAnchor.End; }
+        },
+        (ATTR_LETTER_SPACING) { s.letter_spacing = raw spacing_of(w.text.bytes[0i64...used], v, s.letter_spacing, s.font_size); },
+        (ATTR_WORD_SPACING) { s.word_spacing = raw spacing_of(w.text.bytes[0i64...used], v, s.word_spacing, s.font_size); },
+        (ATTR_BASELINE_SHIFT) {
+            if (raw is_word(w.text.bytes[0i64...used], v, "baseline")) { s.baseline_shift = 0i64; }
+            else if (raw is_word(w.text.bytes[0i64...used], v, "sub")) { s.baseline_shift = 0i64 - (raw mul_div_round(s.font_size, 1i64, 5i64)); }
+            else if (raw is_word(w.text.bytes[0i64...used], v, "super")) { s.baseline_shift = raw mul_div_round(s.font_size, 2i64, 5i64); }
+            else { s.baseline_shift = raw spacing_of(w.text.bytes[0i64...used], v, s.baseline_shift, s.font_size); }
+        },
+        (ATTR_TEXT_DECORATION) { s.decoration = raw decoration_of(w.text.bytes[0i64...used], v); },
+        (ATTR_DIRECTION) { s.right_to_left = raw is_word(w.text.bytes[0i64...used], v, "rtl"); },
+        (ATTR_WHITE_SPACE) { s.preserve_space = raw begins(w.text.bytes[0i64...used], v.from, v.to, "pre"); },
+        (ATTR_TRANSFORM) { s.transform = v; },
+        (ATTR_TRANSFORM_ORIGIN) { s.origin = v; },
+        (ATTR_FILTER) { if (!(raw is_word(w.text.bytes[0i64...used], v, "none"))) { w.features = w.features | SVG_HAS_FILTER; } },
+        (ATTR_MIX_BLEND_MODE) { if (!(raw is_word(w.text.bytes[0i64...used], v, "normal"))) { w.features = w.features | SVG_HAS_BLEND_MODE; } },
+        (ATTR_COLOR_INTERPOLATION) { if (raw is_word(w.text.bytes[0i64...used], v, "linearrgb")) { w.features = w.features | SVG_HAS_LINEAR_RGB; } },
+        (*) { }
+    }
+    pass NIL;
+};
+
+// The style of an element inside of one with the style `parent`, as its place in w.styles.
+pub func:style_of = int64(SvgWork->:w, int64:element, int64:parent) never fails {
+    ElementRules:r = w.rules[element];
+    if (r.parent_style == parent) { pass r.style; }
+    XmlNode:n = w.xml.nodes[element];
+    Style:p = w.styles[parent];
+    Style:s = p;
+    s.opacity = INITIAL.opacity;
+    s.shown = true;
+    s.clip_path = NO_REFERENCE;
+    s.mask = NO_REFERENCE;
+    s.mask_alpha = false;
+    s.non_scaling = false;
+    s.stop_color = INITIAL.stop_color;
+    s.stop_opacity = INITIAL.stop_opacity;
+    s.overflow_set = false;
+    s.overflow_visible = false;
+    s.baseline_shift = 0i64;
+    s.decoration = 0i64;
+    s.transform = INITIAL.transform;
+    s.origin = INITIAL.origin;
+    int64:doc = raw doc_of(w, element);
+    int64:said = 0i64;              // how much text that was
+    bool:any_font = false;
+
+    // Twice, because other lengths depend on the size of the font
+    int64:round = 0i64;
+    while (round < 2i64) decreases (2i64 - round) {
+        bool:first = (round == 0i64);
+        int64:i = 0i64;
+        while (i < n.attr_count) decreases (n.attr_count - i) {
+            XmlAttr:a = w.xml.attrs[n.attrs + i];
+            if ((a.name <= LAST_PRESENTATION) || (a.name == ATTR_TRANSFORM_ORIGIN)) {
+                if (first == (raw is_font(a.name))) { drop apply_declaration(w, @s, p, doc, a.name, a.from, a.to); }
+                said = said + (a.to - a.from) + 16i64;
+            }
+            if (first && (a.name == ATTR_SPACE)) {
+                s.preserve_space = raw text_is(w.text.bytes[0i64...w.text.used], a.from, a.to, "preserve");
+                said = said + 16i64;
+            }
+            i = i + 1i64;
+        }
+        // Rules before the style attribute, and then the same for what is important
+        int64:pass_of = 0i64;
+        while (pass_of < 2i64) decreases (2i64 - pass_of) {
+            bool:important = (pass_of == 1i64);
+            int64:k = 0i64;
+            while (k <= r.matched_count) decreases (r.matched_count - k) {
+                int64:from = r.decls;
+                int64:count = r.decl_count;
+                if (k < r.matched_count) {
+                    int64:rule = w.css.matched[r.matched + k];
+                    from = w.css.rules[rule].decls;
+                    count = w.css.rules[rule].decl_count;
+                }
+                int64:d = 0i64;
+                while (d < count) decreases (count - d) {
+                    CssDecl:e = w.css.decls[from + d];
+                    if ((e.important == important) && (first == (raw is_font(e.name)))) { drop apply_declaration(w, @s, p, doc, e.name, e.from, e.to); }
+                    said = said + (e.to - e.from) + 16i64;
+                    d = d + 1i64;
+                }
+                k = k + 1i64;
+            }
+            pass_of = pass_of + 1i64;
+        }
+        round = round + 1i64;
+    }
+    // Lengths that depend on the font are inherited as what they are here
+    s.stroke_width = raw settled(s.stroke_width, s.font_size);
+    s.dash_offset = raw settled(s.dash_offset, s.font_size);
+    if (s.dash_from != p.dash_from) {
+        int64:i = 0i64;
+        while (i < s.dash_count) decreases (s.dash_count - i) { w.dashes[s.dash_from + i] = raw settled(w.dashes[s.dash_from + i], s.font_size); i = i + 1i64; }
+    }
+    if (!(raw spend(@w.css, said >> 4i64))) { drop exceeded(w, element); }
+    int64:place = parent;
+    if (said > 0i64) {
+        place = w.styles.count;
+        drop list_push(@w.styles, s);
+    } else {
+        // Nothing of its own, but what isn't inherited may differ
+        if (!(raw is_bare(p))) {
+            place = w.styles.count;
+            drop list_push(@w.styles, s);
+        }
+    }
+    r.parent_style = parent;
+    r.style = place;
+    w.rules[element] = r;
+    pass place;
+};
+
+func:is_font = bool(int64:name) pure never fails { pass ((name == ATTR_FONT_SIZE) || (name == ATTR_FONT)); };
+
+func:settled = Length(Length:l, int64:font_size) pure never fails {
+    pass (is ((l.kind == LengthUnit.Em) || (l.kind == LengthUnit.Ex)) : raw user_length(raw length_in(l, font_size, 0i64)) : l);
+};
+
+// Whether a style has nothing that an element inside wouldn't inherit.
+func:is_bare = bool(Style:p) pure never fails {
+    pass ((p.opacity == 65536i64) && (p.clip_path == NO_REFERENCE) && (p.mask == NO_REFERENCE) && (!p.mask_alpha) && (!p.non_scaling) && (p.stop_color == 1i64) && (p.stop_opacity == 65536i64)
+          && (!p.overflow_set) && (p.baseline_shift == 0i64) && (p.decoration == 0i64) && (p.transform.from == p.transform.to) && (p.origin.from == p.origin.to) && p.shown);
+};
+
+// The style of an element from those of everything around it.
+pub func:style_in_document = int64(SvgWork->:w, int64:element) never fails {
+    int64:depth = 0i64;
+    int64:e = element;
+    while (e >= 0i64) decreases (e + 1i64) {
+        if (depth < w.spare.count) { w.spare[depth] = e; } else { drop list_push(@w.spare, e); }
+        depth = depth + 1i64;
+        e = w.xml.nodes[e].parent;
+    }
+    int64:style = 0i64;
+    while (depth > 0i64) decreases depth {
+        depth = depth - 1i64;
+        int64:around = w.spare[depth];
+        style = raw style_of(w, around, style);
+    }
+    pass style;
+};
+
+// --- Attributes that place things
+
+// The length that an attribute says, in user units, or `otherwise`.
+pub func:length_attribute = int64(SvgWork->:w, int64:element, int64:name, int64:style, int64:whole, int64:otherwise) never fails {
+    int64:a = raw attribute_of(@w.xml, element, name);
+    if (a < 0i64) { pass otherwise; }
+    Length:l = raw parse_svg_length(w.text.bytes[0i64...w.text.used], w.xml.attrs[a].from, w.xml.attrs[a].to);
+    pass (is (l.ok) : raw length_in(l, w.styles[style].font_size, whole) : otherwise);
+};
+
+pub func:view_box_of = ViewBox(SvgWork->:w, int64:element) never fails {
+    int64:a = raw attribute_of(@w.xml, element, ATTR_VIEW_BOX);
+    if (a < 0i64) { pass NO_VIEW_BOX; }
+    pass (raw parse_view_box(w.text.bytes[0i64...w.text.used], w.xml.attrs[a].from, w.xml.attrs[a].to));
+};
+
+pub func:aspect_of_element = Aspect(SvgWork->:w, int64:element) never fails {
+    int64:a = raw attribute_of(@w.xml, element, ATTR_PRESERVE_ASPECT_RATIO);
+    if (a < 0i64) { pass ASPECT_DEFAULT; }
+    pass (raw parse_aspect(w.text.bytes[0i64...w.text.used], w.xml.attrs[a].from, w.xml.attrs[a].to));
+};
+
+// One of the two lengths of transform-origin at `at`, or a word. The place behind it.
+func:origin_part = LengthAt(fixed uint8[]:b, int64:at, int64:to, bool:y) never fails {
+    int64:stop = at;
+    while (stop < to) decreases (to - stop) {
+        if ((b[stop] == 32u8) || (b[stop] == 44u8) || (b[stop] == 9u8) || (b[stop] == 10u8)) { break; }
+        stop = stop + 1i64;
+    }
+    Span:s = Span{ from: at, to: stop };
+    int64:percent = -1i64;
+    if (raw is_word(b, s, "center")) { percent = 50i64; }
+    else if (raw is_word(b, s, is (y) : "top" : "left")) { percent = 0i64; }
+    else if (raw is_word(b, s, is (y) : "bottom" : "right")) { percent = 100i64; }
+    if (percent >= 0i64) { pass LengthAt{ length: Length{ ok: true, kind: LengthUnit.Percent, v: percent * LOCAL_ONE }, next: stop }; }
+    pass (raw length_at(b, at, to));
+};
+
+// The transform attribute or property of an element. Its origin is a place in the view.
+pub func:map_of = Affine(SvgWork->:w, int64:element, int64:style, int64:name, int64:view_w, int64:view_h) never fails {
+    int64:used = w.text.used;
+    Style:s = w.styles[style];
+    Affine:m = IDENTITY;
+    if ((s.transform.from < s.transform.to) && (name == ATTR_TRANSFORM)) {
+        TransformResult:t = raw parse_transform_list(w.text.bytes[0i64...used], s.transform.from, s.transform.to, true);
+        if (t.ok) { m = t.map; }
+    } else {
+        int64:a = raw attribute_of(@w.xml, element, name);
+        if (a < 0i64) { pass m; }
+        TransformResult:t = raw parse_transform_list(w.text.bytes[0i64...used], w.xml.attrs[a].from, w.xml.attrs[a].to, false);
+        if (!t.ok) { pass m; }
+        m = t.map;
+    }
+    if (s.origin.from < s.origin.to) {
+        LengthAt:x = raw origin_part(w.text.bytes[0i64...used], s.origin.from, s.origin.to, false);
+        LengthAt:y = LengthAt{ length: Length{ ok: true, kind: LengthUnit.Percent, v: 50i64 * LOCAL_ONE }, next: s.origin.to };
+        int64:next = raw past_comma(w.text.bytes[0i64...used], x.next, s.origin.to);
+        if (next < s.origin.to) { y = raw origin_part(w.text.bytes[0i64...used], next, s.origin.to, true); }
+        if (x.length.ok && y.length.ok) {
+            int64:ox = raw length_in(x.length, s.font_size, view_w);
+            int64:oy = raw length_in(y.length, s.font_size, view_h);
+            m = raw compose(raw compose(raw shifted(ox, oy), m), raw shifted(0i64 - ox, 0i64 - oy));
+        }
+    }
+    pass m;
+};
+
+// --- What is drawn
+
+func:is_graphic = bool(int64:tag) pure never fails {
+    pick (tag) {
+        (TAG_SVG, TAG_G, TAG_A, TAG_USE, TAG_SWITCH, TAG_PATH, TAG_RECT, TAG_CIRCLE, TAG_ELLIPSE, TAG_LINE, TAG_POLYLINE, TAG_POLYGON, TAG_TEXT, TAG_IMAGE) { pass true; },
+        (*) { pass false; }
+    }
+};
+
+func:lower = uint8(uint8:c) pure never fails { pass (is ((c >= 65u8) && (c <= 90u8)) : c + 32u8 : c); };
+
+// Whether one of the languages in b[from...to] is `lang`, or begins with it and a hyphen, or the other way round.
+func:has_language = bool(fixed uint8[]:b, int64:from, int64:to, fixed uint8[]:lang) never fails {
+    int64:i = from;
+    while (i < to) decreases (to - i) {
+        int64:stop = i;
+        while (stop < to) decreases (to - stop) { if (b[stop] == 44u8) { break; } stop = stop + 1i64; }
+        Span:s = raw trimmed(b, i, stop);
+        int64:n = raw min64(s.to - s.from, lang.len);
+        int64:k = 0i64;
+        while (k < n) decreases (n - k) {
+            if ((raw lower(b[s.from + k])) != (raw lower(lang[k]))) { break; }
+            k = k + 1i64;
+        }
+        if ((n > 0i64) && (k == n)) {
+            if ((s.to - s.from == n) && (lang.len == n)) { pass true; }
+            if (s.to - s.from > n) { if (b[s.from + n] == 45u8) { pass true; } }
+            if (lang.len > n) { if (lang[n] == 45u8) { pass true; } }
+        }
+        i = stop + 1i64;
+    }
+    pass false;
+};
+
+func:conditions_hold = bool(SvgWork->:w, int64:element) never fails {
+    if ((raw attribute_of(@w.xml, element, ATTR_REQUIRED_EXTENSIONS)) >= 0i64) { pass false; }
+    int64:a = raw attribute_of(@w.xml, element, ATTR_SYSTEM_LANGUAGE);
+    if (a < 0i64) { pass true; }
+    pass (raw has_language(w.text.bytes[0i64...w.text.used], w.xml.attrs[a].from, w.xml.attrs[a].to, w.lang[0i64...w.lang_len]));
+};
+
+func:add_tree = int64(SvgWork->:w, TreeNode:n) never fails {
+    if (w.tree.count >= w.budget.max_expanded_nodes) {
+        drop exceeded(w, n.element);
+        pass 0i64;
+    }
+    drop list_push(@w.tree, n);
+    pass w.tree.count - 1i64;
+};
+
+func:push_frame = NIL(SvgWork->:w, Frame:f) never fails {
+    Frame:g = f;
+    // On the way to the element that is asked for, only that way is taken
+    if (w.way.count > w.frame_count) {
+        g.next = w.way[w.frame_count];
+        g.only = true;
+        g.via = -1i64;
+    }
+    if (w.frame_count < w.frames.count) { w.frames[w.frame_count] = g; } else { drop list_push(@w.frames, g); }
+    w.frame_count = w.frame_count + 1i64;
+    pass NIL;
+};
+
+pub fixed Box:NOWHERE = Box{ x0: 0i64, y0: 0i64, x1: 0i64, y1: 0i64 };
+
+// An element that opens a view of its own: svg, symbol or marker. It is w wide and h high at (x, y) in the node `outer`, which gets the clip. Its children go into
+// the frame that is pushed.
+pub func:open_view = NIL(SvgWork->:w, int64:element, int64:style, int64:outer, int64:x, int64:y, int64:width, int64:height, int64:context) never fails {
+    if ((w.status.code != SvgError.None) || (width <= 0i64) || (height <= 0i64)) { pass NIL; }
+    Style:s = w.styles[style];
+    ViewBox:v = raw view_box_of(w, element);
+    Affine:m = raw shifted(x, y);
+    int64:view_w = width;
+    int64:view_h = height;
+    if (v.ok) {
+        m = raw compose(m, raw view_box_map(v, raw aspect_of_element(w, element), width, height));
+        view_w = v.w;
+        view_h = v.h;
+    }
+    if (!(raw drawable(m))) { pass NIL; }
+    if (!(s.overflow_set && s.overflow_visible)) {
+        w.tree[outer].clipped = true;
+        w.tree[outer].clip = Box{ x0: x, y0: y, x1: x + width, y1: y + height };
+    }
+    int64:inner = raw add_tree(w, TreeNode{ kind: TreeKind.Group, element: element, style: style, last: 0i64, map: m, view_w: view_w, view_h: view_h, clipped: false, clip: NOWHERE,
+                                            context: context, plain: true });
+    drop push_frame(w, Frame{ next: w.xml.nodes[element].first, only: false, element: element, style: style, node: inner, outer: outer, view_w: view_w, view_h: view_h, via: -1i64,
+                              context: context });
+    pass NIL;
+};
+
+// Whether an element is among those that are open.
+func:is_open = bool(SvgWork->:w, int64:element) never fails {
+    int64:i = 0i64;
+    while (i < w.frame_count) decreases (w.frame_count - i) {
+        if (w.frames[i].element == element) { pass true; }
+        i = i + 1i64;
+    }
+    pass false;
+};
+
+func:uses_open = int64(SvgWork->:w) never fails {
+    int64:n = 0i64;
+    int64:i = 0i64;
+    while (i < w.frame_count) decreases (w.frame_count - i) {
+        if (w.frames[i].via >= 0i64) { n = n + 1i64; }
+        i = i + 1i64;
+    }
+    pass n;
+};
+
+// The element that a use or an image without a file refers to, or -1.
+pub func:target_of = int64(SvgWork->:w, int64:element) never fails {
+    int64:a = raw attribute_of(@w.xml, element, ATTR_HREF);
+    if (a < 0i64) { pass -1i64; }
+    Span:s = raw trimmed(w.text.bytes[0i64...w.text.used], w.xml.attrs[a].from, w.xml.attrs[a].to);
+    if (s.from >= s.to) { pass -1i64; }
+    if (w.text.bytes[s.from] != 35u8) {
+        w.features = w.features | SVG_HAS_EXTERNAL;
+        pass -1i64;
+    }
+    int64:n = raw element_named(w, raw doc_of(w, element), s.from + 1i64, s.to);
+    pass (is (n < 0i64) : -1i64 : n);
+};
+
+// Puts an element into the tree, and opens a frame for what is in it.
+func:visit = NIL(SvgWork->:w, int64:element, Frame:f) never fails {
+    int64:tag = w.xml.nodes[element].tag;
+    bool:symbol = ((tag == TAG_SYMBOL) && (f.via >= 0i64));
+    if (!((raw is_graphic(tag)) || symbol)) {
+        if (tag == TAG_FOREIGN_OBJECT) { w.features = w.features | SVG_HAS_FOREIGN_OBJECT; }
+        else if (tag == TAG_SCRIPT) { w.features = w.features | SVG_HAS_SCRIPT; }
+        else if ((tag == TAG_ANIMATE) || (tag == TAG_ANIMATE_COLOR) || (tag == TAG_ANIMATE_MOTION) || (tag == TAG_ANIMATE_TRANSFORM) || (tag == TAG_SET)) { w.features = w.features | SVG_HAS_ANIMATION; }
+        // On the way to the element that is asked for, everything is a group
+        bool:asked = ((tag > 0i64) && (w.way.count >= w.frame_count));
+        if (asked) { asked = (w.way[w.frame_count - 1i64] == element); }
+        if (!asked) { pass NIL; }
+    }
+    if (!(raw conditions_hold(w, element))) { pass NIL; }
+    int64:style = raw style_of(w, element, f.style);
+    Style:s = w.styles[style];
+    if (!s.shown) { pass NIL; }
+    Affine:m = raw map_of(w, element, style, ATTR_TRANSFORM, f.view_w, f.view_h);
+    if (!(raw drawable(m))) { pass NIL; }
+    TreeNode:n = TreeNode{ kind: TreeKind.Group, element: element, style: style, last: 0i64, map: m, view_w: f.view_w, view_h: f.view_h, clipped: false, clip: NOWHERE,
+                           context: f.context, plain: false };
+    pick (tag) {
+        (TAG_PATH, TAG_RECT, TAG_CIRCLE, TAG_ELLIPSE, TAG_LINE, TAG_POLYLINE, TAG_POLYGON) { n.kind = TreeKind.Shape; },
+        (TAG_TEXT) { n.kind = TreeKind.Text; },
+        (TAG_IMAGE) { n.kind = TreeKind.Image; },
+        (*) { }
+    }
+    int64:node = raw add_tree(w, n);
+    if (w.status.code != SvgError.None) { pass NIL; }
+    w.tree[node].last = node + 1i64;
+    if (n.kind != TreeKind.Group) { pass NIL; }
+    if ((tag == TAG_SVG) || symbol) {
+        int64:x = 0i64;
+        int64:y = 0i64;
+        if (tag == TAG_SVG) {
+            x = raw length_attribute(w, element, ATTR_X, style, f.view_w, 0i64);
+            y = raw length_attribute(w, element, ATTR_Y, style, f.view_h, 0i64);
+        }
+        int64:width = raw length_attribute(w, element, ATTR_WIDTH, style, f.view_w, f.view_w);
+        int64:height = raw length_attribute(w, element, ATTR_HEIGHT, style, f.view_h, f.view_h);
+        if (f.via >= 0i64) {
+            width = raw length_attribute(w, f.via, ATTR_WIDTH, f.style, f.view_w, width);
+            height = raw length_attribute(w, f.via, ATTR_HEIGHT, f.style, f.view_h, height);
+        }
+        drop open_view(w, element, style, node, x, y, width, height, f.context);
+        pass NIL;
+    }
+    Frame:g = Frame{ next: w.xml.nodes[element].first, only: false, element: element, style: style, node: node, outer: -1i64, view_w: f.view_w, view_h: f.view_h, via: -1i64, context: f.context };
+    if (tag == TAG_USE) {
+        int64:target = raw target_of(w, element);
+        if (target < 0i64) { pass NIL; }
+        if ((target == element) || (raw is_open(w, target))) { pass NIL; }
+        if ((raw uses_open(w)) >= w.budget.max_use_depth) {
+            drop exceeded(w, element);
+            pass NIL;
+        }
+        int64:x = raw length_attribute(w, element, ATTR_X, style, f.view_w, 0i64);
+        int64:y = raw length_attribute(w, element, ATTR_Y, style, f.view_h, 0i64);
+        int64:inner = raw add_tree(w, TreeNode{ kind: TreeKind.Group, element: element, style: style, last: 0i64, map: raw shifted(x, y), view_w: f.view_w, view_h: f.view_h, clipped: false,
+                                                clip: NOWHERE, context: node, plain: true });
+        g.next = target;
+        g.only = true;
+        g.node = inner;
+        g.outer = node;
+        g.via = element;
+        g.context = node;
+    }
+    if (tag == TAG_SWITCH) {
+        g.only = true;
+        while (g.next >= 0i64) decreases (w.xml.nodes.count - g.next) {
+            if (raw is_graphic(w.xml.nodes[g.next].tag)) { if (raw conditions_hold(w, g.next)) { break; } }
+            if (w.xml.nodes[g.next].tag == TAG_FOREIGN_OBJECT) { w.features = w.features | SVG_HAS_FOREIGN_OBJECT; }
+            g.next = w.xml.nodes[g.next].next;
+        }
+    }
+    drop push_frame(w, g);
+    pass NIL;
+};
+
+// Goes through what is in the open frames until there is none left above `base`.
+pub func:expand_frames = NIL(SvgWork->:w, int64:base) never fails {
+    while ((w.frame_count > base) && (w.status.code == SvgError.None)) unbounded {
+        Frame:f = w.frames[w.frame_count - 1i64];
+        // Every element that is looked at counts, also when nothing of it is drawn
+        if (!(raw spend(@w.css, 1i64))) {
+            drop exceeded(w, f.element);
+            pass NIL;
+        }
+        if (f.next < 0i64) {
+            w.tree[f.node].last = w.tree.count;
+            if (f.outer >= 0i64) { w.tree[f.outer].last = w.tree.count; }
+            w.frame_count = w.frame_count - 1i64;
+        } else {
+            int64:element = f.next;
+            w.frames[w.frame_count - 1i64].next = is (f.only) : -1i64 : w.xml.nodes[element].next;
+            drop visit(w, element, f);
+        }
+    }
+    pass NIL;
+};
+
+// The tree of an element that isn't drawn where it is: a clipPath, a mask, a marker or a pattern. Its first node is a group for the element itself, which has its style.
+pub func:expand_detached = int64(SvgWork->:w, int64:element, int64:view_w, int64:view_h, int64:context) never fails {
+    int64:style = raw style_in_document(w, element);
+    int64:base = w.frame_count;
+    int64:node = raw add_tree(w, TreeNode{ kind: TreeKind.Group, element: element, style: style, last: 0i64, map: IDENTITY, view_w: view_w, view_h: view_h, clipped: false, clip: NOWHERE,
+                                           context: context, plain: false });
+    if (w.status.code != SvgError.None) { pass 0i64; }
+    w.tree[node].last = node + 1i64;
+    drop push_frame(w, Frame{ next: w.xml.nodes[element].first, only: false, element: element, style: style, node: node, outer: -1i64, view_w: view_w, view_h: view_h, via: -1i64, context: context });
+    drop expand_frames(w, base);
+    pass node;
+};
+
+// The size of a document and its view box, as the attributes of its root say.
+#[derive(Copy)]
+pub struct:RootView = { int64:width; int64:height; ViewBox:box; Aspect:aspect; bool:given; };      // `given`: it has a view box of its own
+
+pub func:root_view = RootView(SvgWork->:w, int64:doc) never fails {
+    int64:root = w.docs[doc].root;
+    ViewBox:v = raw view_box_of(w, root);
+    bool:given = v.ok;
+    int64:style = raw style_of(w, root, 0i64);
+    int64:aw = raw attribute_of(@w.xml, root, ATTR_WIDTH);
+    int64:ah = raw attribute_of(@w.xml, root, ATTR_HEIGHT);
+    Length:lw = NO_LENGTH;
+    Length:lh = NO_LENGTH;
+    if (aw >= 0i64) { lw = raw parse_svg_length(w.text.bytes[0i64...w.text.used], w.xml.attrs[aw].from, w.xml.attrs[aw].to); }
+    if (ah >= 0i64) { lh = raw parse_svg_length(w.text.bytes[0i64...w.text.used], w.xml.attrs[ah].from, w.xml.attrs[ah].to); }
+    int64:font = w.styles[style].font_size;
+    bool:has_w = (lw.ok && (lw.kind != LengthUnit.Percent));
+    bool:has_h = (lh.ok && (lh.kind != LengthUnit.Percent));
+    int64:width = is (has_w) : raw length_in(lw, font, 0i64) : (is (v.ok) : v.w : 300i64 * LOCAL_ONE);
+    int64:height = is (has_h) : raw length_in(lh, font, 0i64) : (is (v.ok) : v.h : 150i64 * LOCAL_ONE);
+    // A side that isn't given keeps the proportions of the view box
+    if (v.ok && (v.w > 0i64) && (v.h > 0i64)) {
+        if (has_w && (!has_h)) { height = raw mul_div_round(width, v.h, v.w); }
+        if (has_h && (!has_w)) { width = raw mul_div_round(height, v.w, v.h); }
+    }
+    if (!v.ok) { v = ViewBox{ ok: true, x: 0i64, y: 0i64, w: width, h: height }; }
+    pass RootView{ width: width, height: height, box: v, aspect: raw aspect_of_element(w, root), given: given };
+};
+
+// Fills w.tree with the document whose root is given, in the units of its view box. With root_id text[id.from...id.to] only that element is drawn, where it is. False when there is no such element.
+pub func:resolve_svg_tree_and_expand_use = bool(SvgWork->:w, int64:doc, Span:id) never fails {
+    int64:root = w.docs[doc].root;
+    RootView:v = raw root_view(w, doc);
+    int64:first = w.xml.nodes[root].first;
+    if (id.from < id.to) {
+        int64:e = raw element_named(w, doc, id.from, id.to);
+        if (e < 0i64) { pass false; }
+        // From the element to the root, and then the other way round
+        int64:depth = 0i64;
+        int64:k = e;
+        while (k != root) decreases (k + 1i64) {
+            if (k < 0i64) { pass false; }
+            depth = depth + 1i64;
+            k = w.xml.nodes[k].parent;
+        }
+        k = 0i64;
+        while (k < depth) decreases (depth - k) { drop list_push(@w.way, 0i64); k = k + 1i64; }
+        while (e != root) decreases (e + 1i64) {
+            if (e < 0i64) { pass false; }
+            depth = depth - 1i64;
+            w.way[depth] = e;
+            e = w.xml.nodes[e].parent;
+        }
+    }
+    int64:style = raw style_of(w, root, 0i64);
+    Affine:m = raw map_of(w, root, style, ATTR_TRANSFORM, v.box.w, v.box.h);
+    if ((!w.styles[style].shown) || (!(raw drawable(m)))) { first = -1i64; m = IDENTITY; }
+    int64:node = raw add_tree(w, TreeNode{ kind: TreeKind.Group, element: root, style: style, last: 0i64, map: m, view_w: v.box.w, view_h: v.box.h, clipped: false, clip: NOWHERE,
+                                           context: -1i64, plain: false });
+    if (w.status.code != SvgError.None) { pass true; }
+    w.tree[node].last = node + 1i64;
+    w.frame_count = 0i64;
+    drop push_frame(w, Frame{ next: first, only: false, element: root, style: style, node: node, outer: -1i64, view_w: v.box.w, view_h: v.box.h, via: -1i64, context: -1i64 });
+    drop expand_frames(w, 0i64);
+    while (w.way.count > 0i64) decreases w.way.count { discard(raw list_pop(@w.way)); }
+    pass true;
+};

@@ -173,7 +173,6 @@ pub fixed int64:SVG_HAS_TEXT = 512i64;              // without a hook for it
 pub fixed int64:SVG_HAS_TEXT_PATH = 1024i64;
 pub fixed int64:SVG_HAS_EXTERNAL = 2048i64;         // pictures and references to other files that nobody resolved
 pub fixed int64:SVG_HAS_BAD_IMAGE = 4096i64;
-pub fixed int64:SVG_HAS_CSS_TRANSFORM = 8192i64;
 
 // Where a picture goes in a space of other proportions
 #[derive(Copy)]

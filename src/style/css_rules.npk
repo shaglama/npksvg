@@ -1,0 +1,511 @@
+mod:css_rules;
+
+// Style sheets: declarations, the selectors that are supported, and which rules an element matches. A selector is a row of compounds like rect.a.b#c with spaces
+// or > between them. One that has anything else matches nothing.
+use "../contracts/svg_types.npk".*;
+use "../geom/fixed_math.npk".*;
+use "../xml/names.npk".*;
+use "../xml/xml_tokenizer.npk".{XmlTree, XmlNode, attribute_of, same_text};
+use "./css_color_vars.npk".{Span, trimmed, begins};
+
+#[derive(Copy)]
+pub struct:CssDecl = { int64:name; int64:from; int64:to; bool:important; };     // ATTR_*, and the value text[from...to]
+
+#[derive(Copy)]
+struct:Compound = {
+    int64:tag;              // TAG_*, ALL_TAGS or NO_TAG
+    Span:id;                // empty for none
+    int64:class_from;
+    int64:class_count;
+    bool:child;             // the compound before it has to match the parent, and not only something around it
+};
+fixed int64:ALL_TAGS = -1i64;
+fixed int64:NO_TAG = -2i64;
+
+#[derive(Copy)]
+struct:CssRule = {
+    int64:compounds;        // where they begin
+    int64:compound_count;
+    int64:weight;           // ids, classes and types, the most important first
+    int64:decls;
+    int64:decl_count;
+};
+
+#[derive(Copy)]
+struct:Keyed = { int64:key; int64:rule; };      // under what a rule is found
+
+pub struct:StyleSheet = {
+    List<CssDecl>:decls;
+    List<Compound>:compounds;
+    List<Span>:classes;
+    List<CssRule>:rules;
+    List<Keyed>:keys;       // of the rules from rule_from on, in order
+    List<Keyed>:spare;
+    int64:rule_from;        // where those of the present document begin
+    List<int64>:matched;    // rules, one element after the other, the most important of each last
+    List<int64>:path;       // the elements around the present one, the root first, and itself
+    int64:path_count;
+    List<bool>:here;        // where on the path a part of a selector can end
+    int64:ops;              // tests that are left
+    int64:max_rules;
+    bool:full;              // there were more rules or tests than SvgBudget allows
+    bool:own_variables;     // there was a declaration of --name
+};
+
+pub func:style_sheet = StyleSheet(SvgBudget:b) never fails {
+    pass StyleSheet{ decls: raw list_init::<CssDecl>(32i64), compounds: raw list_init::<Compound>(8i64), classes: raw list_init::<Span>(8i64), rules: raw list_init::<CssRule>(8i64),
+                     keys: raw list_init::<Keyed>(8i64), spare: raw list_init::<Keyed>(8i64), rule_from: 0i64, matched: raw list_init::<int64>(16i64),
+                     path: raw list_init::<int64>(16i64), path_count: 0i64, here: raw list_init::<bool>(16i64), ops: b.max_style_ops, max_rules: b.max_style_rules, full: false, own_variables: false };
+};
+
+// What comes from now on belongs to another document, for which the rules of those before don't hold.
+pub func:begin_rules = NIL(StyleSheet->:s) never fails {
+    s.rule_from = s.rules.count;
+    s.keys = raw list_init::<Keyed>(8i64);
+    pass NIL;
+};
+
+// Takes n steps from the budget. False when there aren't so many left.
+pub func:spend = bool(StyleSheet->:s, int64:n) never fails {
+    if (n > s.ops) {
+        s.ops = 0i64;
+        s.full = true;
+        pass false;
+    }
+    s.ops = s.ops - n;
+    pass true;
+};
+
+func:is_space = bool(uint8:c) pure never fails { pass ((c == 32u8) || (c == 10u8) || (c == 9u8) || (c == 13u8) || (c == 12u8)); };
+
+func:in_name = bool(uint8:c) pure never fails {
+    pass (((c >= 97u8) && (c <= 122u8)) || ((c >= 65u8) && (c <= 90u8)) || ((c >= 48u8) && (c <= 57u8)) || (c == 45u8) || (c == 95u8) || (c >= 128u8));
+};
+
+func:past_name = int64(fixed uint8[]:b, int64:from, int64:to) never fails {
+    int64:i = from;
+    while (i < to) decreases (to - i) {
+        if (!(raw in_name(b[i]))) { break; }
+        i = i + 1i64;
+    }
+    pass i;
+};
+
+// Puts spaces where comments are, outside of strings.
+pub func:without_comments = NIL(uint8[]:b, int64:from, int64:to) never fails {
+    int64:i = from;
+    uint8:quote = 0u8;
+    while (i < to) decreases (to - i) {
+        uint8:c = b[i];
+        int64:next = i + 1i64;
+        if (quote != 0u8) {
+            if (c == 92u8) { next = i + 2i64; }
+            else if ((c == quote) || (c == 10u8)) { quote = 0u8; }
+        }
+        else if ((c == 34u8) || (c == 39u8)) { quote = c; }
+        else if ((c == 47u8) && (next < to)) {
+            if (b[next] == 42u8) {
+                int64:k = i + 2i64;
+                while (k < to) decreases (to - k) {
+                    if ((b[k] == 47u8) && (k > i + 2i64)) { if (b[k - 1i64] == 42u8) { break; } }
+                    k = k + 1i64;
+                }
+                next = raw min64(k + 1i64, to);
+                k = i;
+                while (k < next) decreases (next - k) { b[k] = 32u8; k = k + 1i64; }
+            }
+        }
+        i = next;
+    }
+    pass NIL;
+};
+
+// The place of the first character in b[from...to] that is `what` and in neither a string nor brackets, or `to`.
+func:find = int64(fixed uint8[]:b, int64:from, int64:to, uint8:what) never fails {
+    int64:i = from;
+    int64:depth = 0i64;
+    uint8:quote = 0u8;
+    while (i < to) decreases (to - i) {
+        uint8:c = b[i];
+        int64:next = i + 1i64;
+        if (quote != 0u8) {
+            if (c == 92u8) { next = i + 2i64; }
+            else if ((c == quote) || (c == 10u8)) { quote = 0u8; }
+        } else {
+            if ((c == what) && (depth == 0i64)) { pass i; }
+            if ((c == 34u8) || (c == 39u8)) { quote = c; }
+            else if ((c == 40u8) || (c == 91u8) || (c == 123u8)) { depth = depth + 1i64; }
+            else if (((c == 41u8) || (c == 93u8) || (c == 125u8)) && (depth > 0i64)) { depth = depth - 1i64; }
+        }
+        i = next;
+    }
+    pass to;
+};
+
+#[derive(Copy)]
+pub struct:DeclAt = { bool:ok; bool:own; CssDecl:decl; int64:next; };       // `own` for a variable of the document, and where the next one begins
+
+// The declaration at b[from...to], which has no comments any more.
+pub func:declaration_at = DeclAt(fixed uint8[]:b, int64:from, int64:to) never fails {
+    int64:stop = raw find(b, from, to, 59u8);
+    DeclAt:none = DeclAt{ ok: false, own: false, decl: CssDecl{ name: 0i64, from: from, to: from, important: false }, next: stop + 1i64 };
+    int64:colon = raw find(b, from, stop, 58u8);
+    if (colon >= stop) { pass none; }
+    Span:name = raw trimmed(b, from, colon);
+    Span:value = raw trimmed(b, colon + 1i64, stop);
+    if (raw begins(b, name.from, name.to, "--")) {
+        none.own = true;
+        pass none;
+    }
+    bool:important = false;
+    int64:mark = value.to;
+    while (mark > value.from) decreases (mark - value.from) {
+        mark = mark - 1i64;
+        if (b[mark] == 33u8) {
+            Span:word = raw trimmed(b, mark + 1i64, value.to);
+            if ((word.to - word.from == 9i64) && (raw begins(b, word.from, word.to, "important"))) {
+                important = true;
+                value = raw trimmed(b, value.from, mark);
+            }
+            break;
+        }
+        if (!((raw in_name(b[mark])) || (raw is_space(b[mark])))) { break; }
+    }
+    // Properties, and transform, which was an attribute first
+    int64:n = raw attribute_named(b, name.from, name.to, true);
+    if ((n <= 0i64) || ((n > LAST_PROPERTY) && (n != ATTR_TRANSFORM) && (n != ATTR_TRANSFORM_ORIGIN)) || (value.from >= value.to)) { pass none; }
+    pass DeclAt{ ok: true, own: false, decl: CssDecl{ name: n, from: value.from, to: value.to, important: important }, next: stop + 1i64 };
+};
+
+// The declarations b[from...to], which have no comments any more.
+func:declarations = NIL(fixed uint8[]:b, int64:from, int64:to, StyleSheet->:s) never fails {
+    int64:i = from;
+    while (i < to) decreases (to - i) {
+        DeclAt:d = raw declaration_at(b, i, to);
+        if (d.own) { s.own_variables = true; }
+        if (d.ok) { drop list_push(@s.decls, d.decl); }
+        i = raw max64(d.next, i + 1i64);
+    }
+    pass NIL;
+};
+
+// The declarations of a style attribute, behind those of `s`.
+pub func:parse_inline_style_decls = NIL(uint8[]:b, int64:from, int64:to, StyleSheet->:s) never fails {
+    drop without_comments(b, from, to);
+    drop declarations(b, from, to, s);
+    pass NIL;
+};
+
+func:name_hash = int64(fixed uint8[]:b, int64:from, int64:to) never fails {
+    int64:h = 0i64;
+    int64:i = from;
+    while (i < to) decreases (to - i) { h = ((h * 16777619i64) + (b[i] => int64) + 1i64) & 1099511627775i64; i = i + 1i64; }
+    pass h;
+};
+fixed int64:KEY_TAG = 1099511627776i64;
+fixed int64:KEY_CLASS = 2199023255552i64;
+fixed int64:KEY_ID = 3298534883328i64;
+
+func:key_of = int64(fixed uint8[]:b, StyleSheet->:s, Compound:c) never fails {
+    if (c.id.from < c.id.to) { pass KEY_ID + (raw name_hash(b, c.id.from, c.id.to)); }
+    if (c.class_count > 0i64) { pass KEY_CLASS + (raw name_hash(b, s.classes[c.class_from].from, s.classes[c.class_from].to)); }
+    pass (is (c.tag == ALL_TAGS) : 0i64 : KEY_TAG + c.tag);
+};
+
+// The complex selector b[from...to], whose rule has the declarations from decls on. Nothing when it has something that isn't supported.
+func:selector = NIL(fixed uint8[]:b, int64:from, int64:to, StyleSheet->:s, int64:decls) never fails {
+    Span:t = raw trimmed(b, from, to);
+    int64:first = s.compounds.count;
+    int64:ids = 0i64;
+    int64:classes = 0i64;
+    int64:types = 0i64;
+    bool:child = false;
+    int64:i = t.from;
+    if (i >= t.to) { pass NIL; }
+    while (i < t.to) decreases (t.to - i) {
+        int64:begin = i;
+        Compound:c = Compound{ tag: ALL_TAGS, id: Span{ from: 0i64, to: 0i64 }, class_from: s.classes.count, class_count: 0i64, child: child };
+        if (b[i] == 42u8) { i = i + 1i64; }
+        else {
+            int64:n = raw past_name(b, i, t.to);
+            if (n > i) {
+                c.tag = raw tag_named(b, i, n);
+                if (c.tag == 0i64) { c.tag = NO_TAG; }
+                types = types + 1i64;
+                i = n;
+            }
+        }
+        while (i < t.to) decreases (t.to - i) {
+            uint8:k = b[i];
+            if ((k != 46u8) && (k != 35u8)) { break; }
+            int64:n = raw past_name(b, i + 1i64, t.to);
+            if (n == i + 1i64) { pass NIL; }
+            if (k == 46u8) {
+                drop list_push(@s.classes, Span{ from: i + 1i64, to: n });
+                c.class_count = c.class_count + 1i64;
+                classes = classes + 1i64;
+            } else {
+                // Two different ids can't both be right
+                if (c.id.from < c.id.to) {
+                    bool:same = (n - (i + 1i64) == c.id.to - c.id.from);
+                    if (same) { same = raw same_text(b, c.id.from, i + 1i64, n - (i + 1i64)); }
+                    if (!same) { c.tag = NO_TAG; }
+                }
+                c.id = Span{ from: i + 1i64, to: n };
+                ids = ids + 1i64;
+            }
+            i = n;
+        }
+        if (i == begin) { pass NIL; }
+        drop list_push(@s.compounds, c);
+        // What is between this compound and the next
+        int64:gap = i;
+        while (gap < t.to) decreases (t.to - gap) {
+            if (!(raw is_space(b[gap]))) { break; }
+            gap = gap + 1i64;
+        }
+        child = false;
+        if (gap < t.to) {
+            if (b[gap] == 62u8) {
+                child = true;
+                gap = gap + 1i64;
+                while (gap < t.to) decreases (t.to - gap) {
+                    if (!(raw is_space(b[gap]))) { break; }
+                    gap = gap + 1i64;
+                }
+                if (gap >= t.to) { pass NIL; }
+            }
+            else if (gap == i) { pass NIL; }
+        }
+        i = gap;
+    }
+    if (s.rules.count - s.rule_from >= s.max_rules) {
+        s.full = true;
+        pass NIL;
+    }
+    Compound:last = s.compounds[s.compounds.count - 1i64];
+    int64:key = raw key_of(b, s, last);
+    drop list_push(@s.keys, Keyed{ key: key, rule: s.rules.count });
+    drop list_push(@s.rules, CssRule{ compounds: first, compound_count: s.compounds.count - first,
+                                      weight: ((raw min64(ids, 1023i64)) << 20i64) | ((raw min64(classes, 1023i64)) << 10i64) | (raw min64(types, 1023i64)), decls: decls,
+                                      decl_count: s.decls.count - decls });
+    pass NIL;
+};
+
+// The rules of the style sheet b[from...to], behind those that are there.
+pub func:parse_style_sheet = NIL(uint8[]:b, int64:from, int64:to, StyleSheet->:s) never fails {
+    drop without_comments(b, from, to);
+    int64:i = from;
+    while (i < to) decreases (to - i) {
+        int64:begin = i;
+        while (i < to) decreases (to - i) {
+            // <!-- and --> may stand around a style sheet
+            if (raw begins(b, i, to, "<!--")) { i = i + 3i64; }
+            else if (raw begins(b, i, to, "-->")) { i = i + 2i64; }
+            else if (!(raw is_space(b[i]))) { break; }
+            i = i + 1i64;
+        }
+        if (i >= to) { break; }
+        int64:open = raw find(b, i, to, 123u8);
+        if (b[i] == 64u8) {
+            // @import and the like end with a semicolon, @media and the like with a block. None of them is used
+            int64:semicolon = raw find(b, i, to, 59u8);
+            if (semicolon < open) {
+                i = semicolon + 1i64;
+                continue;
+            }
+        }
+        if (open >= to) { break; }
+        int64:close = raw find(b, open + 1i64, to, 125u8);
+        if (b[i] != 64u8) {
+            int64:decls = s.decls.count;
+            drop declarations(b, open + 1i64, close, s);
+            int64:k = i;
+            while (k < open) decreases (open - k) {
+                int64:comma = raw find(b, k, open, 44u8);
+                drop selector(b, k, comma, s, decls);
+                k = comma + 1i64;
+            }
+        }
+        i = raw max64(close, begin) + 1i64;
+    }
+    pass NIL;
+};
+
+// Whether p comes before q or is the same.
+func:in_order = bool(Keyed:p, Keyed:q) pure never fails { pass ((p.key < q.key) || ((p.key == q.key) && (p.rule <= q.rule))); };
+
+// Sorts the keys, by merging longer and longer runs.
+pub func:index_rules = NIL(StyleSheet->:s) never fails {
+    int64:n = s.keys.count;
+    while (s.spare.count < n) decreases (n - s.spare.count) { drop list_push(@s.spare, Keyed{ key: 0i64, rule: 0i64 }); }
+    int64:run = 1i64;
+    while (run < n) decreases (n - run) {
+        int64:at = 0i64;
+        while (at < n) decreases (n - at) {
+            int64:middle = raw min64(at + run, n);
+            int64:stop = raw min64(at + (2i64 * run), n);
+            int64:p = at;
+            int64:q = middle;
+            int64:to = at;
+            while (to < stop) decreases (stop - to) {
+                bool:first = (p < middle);
+                if (first && (q < stop)) { first = raw in_order(s.keys[p], s.keys[q]); }
+                if (first) {
+                    s.spare[to] = s.keys[p];
+                    p = p + 1i64;
+                } else {
+                    s.spare[to] = s.keys[q];
+                    q = q + 1i64;
+                }
+                to = to + 1i64;
+            }
+            at = stop;
+        }
+        at = 0i64;
+        while (at < n) decreases (n - at) { s.keys[at] = s.spare[at]; at = at + 1i64; }
+        run = run * 2i64;
+    }
+    pass NIL;
+};
+
+// Whether the class attribute b[from...to] has the class b[name.from...name.to].
+func:has_class = bool(fixed uint8[]:b, int64:from, int64:to, Span:name) never fails {
+    int64:i = from;
+    while (i < to) decreases (to - i) {
+        int64:stop = i;
+        while (stop < to) decreases (to - stop) {
+            if (raw is_space(b[stop])) { break; }
+            stop = stop + 1i64;
+        }
+        if (stop - i == name.to - name.from) { if (raw same_text(b, i, name.from, stop - i)) { pass true; } }
+        i = stop + 1i64;
+    }
+    pass false;
+};
+
+func:matches = bool(fixed uint8[]:b, XmlTree->:x, StyleSheet->:s, Compound:c, int64:node) never fails {
+    if (!(raw spend(s, 1i64))) { pass false; }
+    if (c.tag != ALL_TAGS) { if (x.nodes[node].tag != c.tag) { pass false; } }
+    if (c.id.from < c.id.to) {
+        int64:a = raw attribute_of(x, node, ATTR_ID);
+        if (a < 0i64) { pass false; }
+        int64:from = x.attrs[a].from;
+        if (x.attrs[a].to - from != c.id.to - c.id.from) { pass false; }
+        if (!(raw same_text(b, from, c.id.from, c.id.to - c.id.from))) { pass false; }
+    }
+    if (c.class_count > 0i64) {
+        int64:a = raw attribute_of(x, node, ATTR_CLASS);
+        if (a < 0i64) { pass false; }
+        int64:from = x.attrs[a].from;
+        int64:to = x.attrs[a].to;
+        int64:k = 0i64;
+        while (k < c.class_count) decreases (c.class_count - k) {
+            if (!(raw spend(s, (to - from) >> 4i64))) { pass false; }
+            if (!(raw has_class(b, from, to, s.classes[c.class_from + k]))) { pass false; }
+            k = k + 1i64;
+        }
+    }
+    pass true;
+};
+
+// Whether a rule holds for the last element of the path. The set of places where a part of the selector can end goes from the back to the front, so that nothing is tried twice.
+func:rule_matches = bool(fixed uint8[]:b, XmlTree->:x, StyleSheet->:s, int64:rule) never fails {
+    CssRule:r = s.rules[rule];
+    int64:k = r.compound_count - 1i64;
+    Compound:c = s.compounds[r.compounds + k];
+    int64:n = s.path_count;
+    if (!(raw matches(b, x, s, c, s.path[n - 1i64]))) { pass false; }
+    while (s.here.count < n) decreases (n - s.here.count) { drop list_push(@s.here, false); }
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { s.here[i] = (i == n - 1i64); i = i + 1i64; }
+    int64:deepest = n - 1i64;
+    while (k > 0i64) decreases k {
+        bool:child = c.child;
+        k = k - 1i64;
+        c = s.compounds[r.compounds + k];
+        int64:next = -1i64;
+        i = 0i64;
+        while (i < n) decreases (n - i) {
+            bool:candidate = (i < deepest);
+            if (child) { candidate = is (i + 1i64 < n) : s.here[i + 1i64] : false; }
+            if (candidate) { candidate = raw matches(b, x, s, c, s.path[i]); }
+            s.here[i] = candidate;          // here[i + 1] is still that of the compound behind
+            if (candidate) { next = i; }
+            i = i + 1i64;
+        }
+        if (next < 0i64) { pass false; }
+        deepest = next;
+    }
+    pass true;
+};
+
+// Puts the rules under `key` that hold for the last element of the path into `matched`, from `first` on in their order.
+func:collect = NIL(fixed uint8[]:b, XmlTree->:x, StyleSheet->:s, int64:key, int64:first) never fails {
+    int64:low = 0i64;
+    int64:high = s.keys.count;
+    while (low < high) decreases (high - low) {
+        int64:middle = (low + high) >> 1i64;
+        if (s.keys[middle].key < key) { low = middle + 1i64; } else { high = middle; }
+    }
+    while (low < s.keys.count) decreases (s.keys.count - low) {
+        if (s.keys[low].key != key) { break; }
+        int64:rule = s.keys[low].rule;
+        if (raw rule_matches(b, x, s, rule)) {
+            int64:at = s.matched.count;
+            drop list_push(@s.matched, rule);
+            int64:weight = s.rules[rule].weight;
+            while (at > first) decreases (at - first) {
+                int64:before = s.matched[at - 1i64];
+                int64:its = s.rules[before].weight;
+                if ((its < weight) || ((its == weight) && (before <= rule))) { break; }
+                s.matched[at] = before;
+                at = at - 1i64;
+                if (!(raw spend(s, 1i64))) { pass NIL; }
+            }
+            s.matched[at] = rule;
+        }
+        low = low + 1i64;
+    }
+    pass NIL;
+};
+
+// Finds the rules for an element, whose path has to be s.path. They go behind the others in s.matched, the one that counts most last.
+pub func:match_element = NIL(fixed uint8[]:b, XmlTree->:x, StyleSheet->:s, int64:node) never fails {
+    int64:first = s.matched.count;
+    if (s.keys.count == 0i64) { pass NIL; }
+    drop collect(b, x, s, 0i64, first);
+    drop collect(b, x, s, KEY_TAG + x.nodes[node].tag, first);
+    int64:a = raw attribute_of(x, node, ATTR_CLASS);
+    if (a >= 0i64) {
+        int64:i = x.attrs[a].from;
+        int64:to = x.attrs[a].to;
+        while (i < to) decreases (to - i) {
+            int64:stop = i;
+            while (stop < to) decreases (to - stop) {
+                if (raw is_space(b[stop])) { break; }
+                stop = stop + 1i64;
+            }
+            if (stop > i) {
+                if (!(raw spend(s, 1i64))) { pass NIL; }
+                drop collect(b, x, s, KEY_CLASS + (raw name_hash(b, i, stop)), first);
+            }
+            i = stop + 1i64;
+        }
+    }
+    a = raw attribute_of(x, node, ATTR_ID);
+    if (a >= 0i64) { drop collect(b, x, s, KEY_ID + (raw name_hash(b, x.attrs[a].from, x.attrs[a].to)), first); }
+    pass NIL;
+};
+
+// Goes to the next element in the order of the document: s.path becomes its path.
+pub func:enter_element = NIL(XmlTree->:x, StyleSheet->:s, int64:node) never fails {
+    int64:parent = x.nodes[node].parent;
+    while (s.path_count > 0i64) decreases s.path_count {
+        if (s.path[s.path_count - 1i64] == parent) { break; }
+        s.path_count = s.path_count - 1i64;
+    }
+    if (s.path_count < s.path.count) { s.path[s.path_count] = node; } else { drop list_push(@s.path, node); }
+    s.path_count = s.path_count + 1i64;
+    pass NIL;
+};

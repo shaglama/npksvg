@@ -52,6 +52,7 @@ fi
 step "the blueprint and the code agree" python3 -B tests/check_npksvg_plan.py
 step "WP-01 the words of an asset, and maps of the plane" python3 -B tests/wp01_contracts.py
 step "WP-03 to WP-05 packed files, encodings and XML, next to expat (AT-SVG-03 to 05)" python3 -B tests/wp05_xml.py
+step "WP-07 styles, references and what is drawn (AT-SVG-06, 08)" python3 -B tests/wp07_cascade.py
 step "WP-06, WP-08 to WP-10 paths, arcs, transforms, view boxes, lengths and colours (AT-SVG-07, 09 to 11)" python3 -B tests/wp10_paths.py
 step "WP-30 fixed-point numbers (AT-SVG-26)" python3 -B tests/wp30_math.py
 

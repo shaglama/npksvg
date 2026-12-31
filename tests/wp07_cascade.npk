@@ -1,0 +1,157 @@
+mod:wp07_cascade;
+
+use "../src/contracts/compiled_ir.npk".*;
+use "../src/contracts/svg_types.npk".*;
+use "../src/geom/affine.npk".*;
+use "../src/geom/fixed_math.npk".*;
+use "../src/style/cascade_defs.npk".*;
+use "../src/style/css_color_vars.npk".*;
+use "../src/style/css_rules.npk".*;
+use "../src/xml/names.npk".*;
+use "../src/xml/svgz_inflate.npk".*;
+use "../src/xml/xml_tokenizer.npk".*;
+use "./batch.npk".*;
+use "./veil.npk".*;
+use "./words.npk".*;
+
+func:put_paint = NIL(Out->:o, Paint:p) never fails {
+    drop put64(o, p.kind =>! int64); drop put64(o, p.slot); drop put64(o, p.node);
+    pass NIL;
+};
+
+func:put_style = NIL(Out->:o, Style:s) never fails {
+    drop put64(o, s.color);
+    drop put64(o, is (s.unseen) : 1i64 : 0i64);
+    drop put64(o, s.opacity);
+    drop put_paint(o, s.fill);
+    drop put64(o, s.fill_opacity);
+    drop put64(o, is (s.fill_even_odd) : 1i64 : 0i64);
+    drop put_paint(o, s.stroke);
+    drop put64(o, s.stroke_opacity);
+    drop put64(o, s.stroke_width.v);
+    drop put64(o, s.cap =>! int64);
+    drop put64(o, s.join =>! int64);
+    drop put64(o, s.miter);
+    drop put64(o, s.dash_count);
+    drop put64(o, s.dash_offset.v);
+    drop put64(o, is (s.non_scaling) : 1i64 : 0i64);
+    drop put64(o, s.paint_order);
+    drop put64(o, s.clip_path);
+    drop put64(o, is (s.clip_even_odd) : 1i64 : 0i64);
+    drop put64(o, s.mask);
+    drop put64(o, is (s.mask_alpha) : 1i64 : 0i64);
+    drop put64(o, s.marker_start); drop put64(o, s.marker_mid); drop put64(o, s.marker_end);
+    drop put64(o, s.stop_color);
+    drop put64(o, s.stop_opacity);
+    drop put64(o, is (!s.overflow_set) : 0i64 : (is (s.overflow_visible) : 2i64 : 1i64));
+    drop put64(o, s.family.from); drop put64(o, s.family.to);
+    drop put64(o, s.font_size);
+    drop put64(o, s.font_weight);
+    drop put64(o, s.font_style =>! int64);
+    drop put64(o, s.anchor =>! int64);
+    drop put64(o, is (s.preserve_space) : 1i64 : 0i64);
+    pass NIL;
+};
+
+// The styles of all elements, or the tree. n[1] is what root_id is, as the first so many bytes; n[2] and n[3] change the budget
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    Out:o = raw out_make();
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        o.n = 0i64;
+        SvgBudget:budget = SVG_BUDGET;
+        if (c.n[2i64] > 0i64) { budget.max_expanded_nodes = c.n[2i64]; }
+        if (c.n[3i64] > 0i64) { budget.max_style_ops = c.n[3i64]; }
+        SvgWork:w = raw svg_work(budget, string_bytes("en"));
+        int64:id_len = c.n[1i64];
+        w.status = raw unwrap_svg_or_svgz_utf8(b[(c.from + id_len)...c.to], budget, @w.text);
+        int64:doc = -1i64;
+        if (w.status.code == SvgError.None) { doc = raw open_document(@w, 0i64); }
+        Span:id = Span{ from: 0i64, to: 0i64 };
+        if (id_len > 0i64) {
+            id.from = w.text.used;
+            int64:i = 0i64;
+            while (i < id_len) decreases (id_len - i) { w.text.bytes[w.text.used + i] = b[c.from + i]; i = i + 1i64; }
+            w.text.used = w.text.used + id_len;
+            id.to = w.text.used;
+        }
+        bool:there = true;
+        if ((w.status.code == SvgError.None) && (c.n[0i64] == 0i64)) {
+            int64:i = 0i64;
+            while (i < w.xml.nodes.count) decreases (w.xml.nodes.count - i) {
+                if (w.xml.nodes[i].tag != TEXT_NODE) {
+                    int64:s = raw style_in_document(@w, i);
+                    drop put64(@o, i);
+                    drop put64(@o, is (w.styles[s].shown) : 1i64 : 0i64);
+                    drop put_style(@o, w.styles[s]);
+                }
+                i = i + 1i64;
+            }
+        }
+        if ((w.status.code == SvgError.None) && (c.n[0i64] > 0i64)) {
+            there = raw resolve_svg_tree_and_expand_use(@w, doc, id);
+            int64:i = 0i64;
+            while ((i < w.tree.count) && (c.n[0i64] == 1i64)) decreases (w.tree.count - i) {
+                TreeNode:t = w.tree[i];
+                drop put64(@o, t.kind =>! int64); drop put64(@o, t.element); drop put64(@o, t.last);
+                drop put64(@o, t.map.a); drop put64(@o, t.map.b); drop put64(@o, t.map.c); drop put64(@o, t.map.d); drop put64(@o, t.map.e); drop put64(@o, t.map.f);
+                drop put64(@o, t.view_w); drop put64(@o, t.view_h);
+                drop put64(@o, is (t.clipped) : 1i64 : 0i64);
+                drop put64(@o, t.clip.x0); drop put64(@o, t.clip.y0); drop put64(@o, t.clip.x1); drop put64(@o, t.clip.y1);
+                drop put64(@o, t.context);
+                drop put64(@o, is (t.plain) : 1i64 : 0i64);
+                i = i + 1i64;
+            }
+        }
+        // The slots come last, four numbers each
+        int64:i = 0i64;
+        while (i < w.paints.slots.count) decreases (w.paints.slots.count - i) {
+            SvgPaintSlot:s = w.paints.slots[i];
+            drop put64(@o, s.kind =>! int64); drop put64(@o, s.color => int64); drop put64(@o, s.name); drop put64(@o, s.fallback);
+            i = i + 1i64;
+        }
+        drop answer(w.status.code =>! int64, is (there) : w.features : -1i64, w.tree.count, w.paints.slots.count, o.bytes[0i64...o.n]);
+        at = c.to;
+    }
+    pass NIL;
+};
+
+// The declarations of a style attribute that is any 24 bytes.
+pub func:proof_declarations = int32() never fails {
+    buffer:t = buffer_new(24i64);
+    drop veil_bytes(t[0i64...24i64]);
+    int64:from = raw veil_int(1i64, 0i64, 24i64);
+    int64:to = raw veil_int(20i64, 0i64, 24i64);
+    drop without_comments(t[0i64...24i64], from, to);
+    discard(raw declaration_at(t[0i64...24i64], from, to));
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len > 1i64) { drop run(raw arg(argv, 1i64)); exit 0i32; }
+    exit (raw proof_declarations());
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};
