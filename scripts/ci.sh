@@ -51,6 +51,7 @@ else
 fi
 step "the blueprint and the code agree" python3 -B tests/check_npksvg_plan.py
 step "WP-01 the words of an asset, and maps of the plane" python3 -B tests/wp01_contracts.py
+step "WP-03 to WP-05 packed files, encodings and XML, next to expat (AT-SVG-03 to 05)" python3 -B tests/wp05_xml.py
 step "WP-30 fixed-point numbers (AT-SVG-26)" python3 -B tests/wp30_math.py
 
 echo "[ci] $ran of $count steps passed (part $part/$parts)$( (( has_nikos )) || echo ', without the proofs')"

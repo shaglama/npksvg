@@ -1,0 +1,127 @@
+mod:wp05_xml;
+
+use "../src/contracts/svg_types.npk".*;
+use "../src/geom/fixed_math.npk".*;
+use "../src/xml/names.npk".*;
+use "../src/xml/svgz_inflate.npk".*;
+use "../src/xml/xml_tokenizer.npk".*;
+use "./batch.npk".*;
+use "./veil.npk".*;
+use "./words.npk".*;
+
+func:put_part = NIL(Out->:o, fixed uint8[]:b, int64:from, int64:to) never fails {
+    drop put64(o, to - from);
+    drop put_text(o, b[from...to]);
+    pass NIL;
+};
+
+// The status, and all that was kept: for each node its numbers, its text, and its attributes.
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    Out:o = raw out_make();
+    TextStore:t = raw text_store();
+    XmlTree:x = raw xml_tree();
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        o.n = 0i64;
+        SvgBudget:budget = SVG_BUDGET;
+        if (c.n[1i64] > 0i64) { budget.max_input_bytes = c.n[1i64]; }
+        // Half of the documents come behind another one, as one in a data: URI does
+        int64:from = 0i64;
+        if (c.n[0i64] != 1i64) { t.used = 0i64; x = raw xml_tree(); } else { from = t.used; }
+        int64:nodes = x.nodes.count;
+        SvgStatus:s = raw unwrap_svg_or_svgz_utf8(b[c.from...c.to], budget, @t);
+        if (s.code == SvgError.None) {
+            drop parse_hardened_svg_xml(t.bytes[0i64...t.used], from, @x, budget);
+            s = x.status;
+            if (c.n[2i64] == 0i64) {
+                int64:i = nodes;
+                while (i < x.nodes.count) decreases (x.nodes.count - i) {
+                    XmlNode:n = x.nodes[i];
+                    drop put64(@o, n.tag);
+                    drop put64(@o, is (n.parent >= 0i64) : n.parent - nodes : -1i64);
+                    drop put64(@o, is (n.first >= 0i64) : n.first - nodes : -1i64);
+                    drop put64(@o, is (n.next >= 0i64) : n.next - nodes : -1i64);
+                    drop put64(@o, n.at);
+                    drop put_part(@o, t.bytes[0i64...t.used], n.from, n.to);
+                    drop put64(@o, n.attr_count);
+                    int64:k = 0i64;
+                    while (k < n.attr_count) decreases (n.attr_count - k) {
+                        XmlAttr:a = x.attrs[n.attrs + k];
+                        drop put64(@o, a.name);
+                        drop put_part(@o, t.bytes[0i64...t.used], a.from, a.to);
+                        k = k + 1i64;
+                    }
+                    i = i + 1i64;
+                }
+            }
+        }
+        drop answer(s.code =>! int64, s.at, x.nodes.count - nodes, t.used, o.bytes[0i64...o.n]);
+        at = c.to;
+    }
+    pass NIL;
+};
+
+func:names_test = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        drop answer(raw tag_named(b, c.from, c.to), raw attribute_named(b, c.from, c.to, false), raw attribute_named(b, c.from, c.to, true), raw colour_named(b, c.from, c.to),
+                    b[0i64...0i64]);
+        at = c.to;
+    }
+    pass NIL;
+};
+
+pub func:proof_names = int32() never fails {
+    buffer:text = buffer_new(24i64);
+    drop veil_bytes(text[0i64...24i64]);
+    int64:from = raw veil_int(2i64, -3i64, 30i64);
+    int64:to = raw veil_int(9i64, -3i64, 60i64);
+    fixed uint8[]:b = text[0i64...24i64];
+    discard(raw tag_named(b, from, to));
+    discard(raw attribute_named(b, from, to, true));
+    discard(raw colour_named(b, from, to));
+    pass 0i32;
+};
+
+pub func:proof_bytes = int32() never fails {
+    buffer:text = buffer_new(24i64);
+    drop veil_bytes(text[0i64...24i64]);
+    discard(raw good_until(text[0i64...24i64]));
+    buffer:to = buffer_new(8i64);
+    discard(raw put_utf8(to[0i64...8i64], raw veil_int(1i64, 0i64, 4i64), raw veil_any(5i64)));
+    discard(raw allowed(raw veil_any(5i64)));
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len == 2i64) { drop run(raw arg(argv, 1i64)); exit 0i32; }
+    if (argv.len > 2i64) { drop names_test(raw arg(argv, 2i64)); exit 0i32; }
+    exit (raw proof_names()) + (raw proof_bytes());
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

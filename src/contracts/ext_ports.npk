@@ -1,0 +1,26 @@
+mod:ext_ports;
+
+// The only file that knows other repositories: npkcompress and npkimg, which have to be checked out next to this one.
+use "../../../npkcompress/src/api/npkcompress_api.npk".*;
+use "./svg_types.npk".*;
+
+// How long a gzip stream says that its text is, or -1 when it is too short to be one.
+pub func:unpacked_length = int64(fixed uint8[]:src) never fails {
+    if (src.len < 18i64) { pass -1i64; }
+    int64:at = src.len - 4i64;
+    pass ((src[at] => int64) | ((src[at + 1i64] => int64) << 8i64) | ((src[at + 2i64] => int64) << 16i64) | ((src[at + 3i64] => int64) << 24i64));
+};
+
+pub fixed int64:MAX_RATIO = 100i64;                 // of an unpacked text to its file
+pub fixed int64:RATIO_FROM = 65536i64;              // smaller texts may be packed as well as they like
+
+// Unpacks the gzip stream that is all of src into dst, which is as long as the text. Lengths and the checksum have to be right.
+pub func:unpack_gzip = SvgError(fixed uint8[]:src, uint8[]:dst) never fails {
+    CompressLimits:lim = CompressLimits{ max_output_bytes: dst.len, max_window_bytes: 65536i64, max_expansion_ratio: MAX_RATIO, max_members: 1i64,
+                                         max_header_bytes: 65536i64, max_ticks: 0i64 };
+    CompressSession:z = raw cmp_session_new(lim);
+    StepOutcome:r = raw cmp_decode_all(@z, CodecKind.Gzip, NO_DICT, src, dst);
+    if (r.err == CmpStatus.ErrCompressionBombDetected) { pass SvgError.CompressionBomb; }
+    if ((r.status != StepStatus.StreamDone) || (r.total_out != dst.len) || (r.total_in != src.len)) { pass SvgError.BadCompression; }
+    pass SvgError.None;
+};

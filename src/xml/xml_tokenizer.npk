@@ -1,0 +1,671 @@
+mod:xml_tokenizer;
+
+// XML 1.0 with namespaces, without recursion, and without what makes it dangerous: no entities but the five that are always there, no document type
+// with declarations, no inclusion of other files. What is kept is a list of elements in the order of the file, with the attributes that mean
+// something, and the text where there may be some. Everything else is only checked: a file with an error has no drawing.
+use "../contracts/svg_types.npk".*;
+use "../geom/fixed_math.npk".*;
+use "./names.npk".*;
+use "./svgz_inflate.npk".{allowed, put_utf8};
+
+pub fixed int64:TEXT_NODE = -1i64;
+
+#[derive(Copy)]
+pub struct:XmlNode = {
+    int64:tag;              // TAG_*, 0 for an unknown element, or TEXT_NODE
+    int64:parent;           // -1 for the root of a document
+    int64:first;            // child, or -1
+    int64:next;             // child of the same parent, or -1
+    int64:attrs;            // where its attributes begin
+    int64:attr_count;
+    int64:from;             // of a text: what it says is text[from...to]
+    int64:to;
+    int64:at;               // where it is in the document
+};
+
+#[derive(Copy)]
+pub struct:XmlAttr = { int64:name; int64:from; int64:to; };     // ATTR_*, and the value text[from...to]
+
+#[derive(Copy)]
+enum:Space = { Svg; Xlink; Xml; Include; Other; };
+
+#[derive(Copy)]
+struct:NameSpace = { int64:from; int64:len; Space:kind; int64:uri; int64:uri_to; };     // what a prefix stands for. An empty one is that of names without
+
+#[derive(Copy)]
+struct:OpenTag = {
+    int64:from; int64:to;   // its name, prefix and all
+    int64:node;             // -1 when nothing of it is kept
+    int64:last;             // child, or -1
+    int64:spaces;           // how many name spaces there were before it
+    bool:says;              // its text is kept
+};
+
+#[derive(Copy)]
+struct:RawAttr = { int64:at; int64:colon; int64:to; int64:hash; int64:from; int64:end_at; };     // the name is text[at...to], the value text[from...end_at]
+
+pub struct:XmlTree = {
+    List<XmlNode>:nodes;
+    List<XmlAttr>:attrs;
+    List<NameSpace>:spaces;
+    List<OpenTag>:open;
+    List<RawAttr>:raw_attrs;
+    int64:space_count;      // of `spaces`, whose places are used again. So are those of `open` and `raw_attrs`
+    int64:open_count;
+    int64:raw_count;
+    int64:start;            // where the document begins in the text
+    SvgStatus:status;
+};
+
+pub func:xml_tree = XmlTree() never fails {
+    pass XmlTree{ nodes: raw list_init::<XmlNode>(64i64), attrs: raw list_init::<XmlAttr>(256i64), spaces: raw list_init::<NameSpace>(16i64),
+                  open: raw list_init::<OpenTag>(16i64), raw_attrs: raw list_init::<RawAttr>(32i64), space_count: 0i64, open_count: 0i64, raw_count: 0i64,
+                  start: 0i64, status: SVG_FINE };
+};
+
+fixed int64:MAX_SPACES = 256i64;    // that can be in force at once
+
+func:wrong = int64(XmlTree->:x, SvgError:code, int64:at) never fails {
+    if (x.status.code == SvgError.None) { x.status = SvgStatus{ code: code, at: at - x.start }; }
+    pass INT64_MOST;                // where every loop over the text ends
+};
+func:malformed = int64(XmlTree->:x, int64:at) never fails { pass (raw wrong(x, SvgError.MalformedXml, at)); };
+
+func:is_space = bool(uint8:c) pure never fails { pass ((c == 32u8) || (c == 10u8) || (c == 9u8) || (c == 13u8)); };
+
+// Every character beyond ASCII may be in a name.
+func:begins_name = bool(uint8:c) pure never fails {
+    pass (((c >= 97u8) && (c <= 122u8)) || ((c >= 65u8) && (c <= 90u8)) || (c == 95u8) || (c == 58u8) || (c >= 128u8));
+};
+func:in_name = bool(uint8:c) pure never fails { pass ((raw begins_name(c)) || ((c >= 48u8) && (c <= 57u8)) || (c == 45u8) || (c == 46u8)); };
+
+func:past_space = int64(fixed uint8[]:b, int64:from) never fails {
+    int64:i = from;
+    while (i < b.len) decreases (b.len - i) {
+        if (!(raw is_space(b[i]))) { break; }
+        i = i + 1i64;
+    }
+    pass i;
+};
+
+func:past_name = int64(fixed uint8[]:b, int64:from) never fails {
+    if (from >= b.len) { pass from; }
+    if (!(raw begins_name(b[from]))) { pass from; }
+    int64:i = from + 1i64;
+    while (i < b.len) decreases (b.len - i) {
+        if (!(raw in_name(b[i]))) { break; }
+        i = i + 1i64;
+    }
+    pass i;
+};
+
+func:has = bool(fixed uint8[]:b, int64:at, string:what) never fails {
+    fixed uint8[]:w = string_bytes(what);
+    if (w.len > b.len - at) { pass false; }
+    int64:i = 0i64;
+    while (i < w.len) decreases (w.len - i) {
+        if (b[at + i] != w[i]) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+// Behind the next `what`, or -1.
+func:past = int64(fixed uint8[]:b, int64:from, string:what) never fails {
+    int64:i = from;
+    while (i < b.len) decreases (b.len - i) {
+        if (raw has(b, i, what)) { pass i + string_bytes(what).len; }
+        i = i + 1i64;
+    }
+    pass -1i64;
+};
+
+pub func:same_text = bool(fixed uint8[]:b, int64:p, int64:q, int64:len) never fails {
+    if ((p < 0i64) || (q < 0i64) || (len > b.len - p) || (len > b.len - q)) { pass false; }
+    int64:i = 0i64;
+    while (i < len) decreases (len - i) {
+        if (b[p + i] != b[q + i]) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+pub func:text_is = bool(fixed uint8[]:b, int64:from, int64:to, string:what) never fails {
+    if (string_bytes(what).len != to - from) { pass false; }
+    pass (raw has(b, from, what));
+};
+
+#[derive(Copy)]
+struct:Reference = { int64:c; int64:next; };        // the character, or -1 when it is none, and what is behind the semicolon
+
+// &name; or &#number; at b[at].
+func:reference = Reference(fixed uint8[]:b, int64:at) never fails {
+    Reference:bad = Reference{ c: -1i64, next: at };
+    if (at + 2i64 >= b.len) { pass bad; }
+    if (b[at + 1i64] == 35u8) {
+        int64:i = at + 2i64;
+        int64:base = 10i64;
+        if (b[i] == 120u8) {
+            base = 16i64;
+            i = i + 1i64;
+        }
+        int64:c = 0i64;
+        int64:first = i;
+        while (i < b.len) decreases (b.len - i) {
+            uint8:d = b[i];
+            if (d == 59u8) { break; }
+            int64:v = 99i64;
+            if ((d >= 48u8) && (d <= 57u8)) { v = (d - 48u8) => int64; }
+            else if ((d >= 97u8) && (d <= 102u8)) { v = (d - 87u8) => int64; }
+            else if ((d >= 65u8) && (d <= 70u8)) { v = (d - 55u8) => int64; }
+            if (v >= base) { pass bad; }
+            c = raw min64((c * base) + v, 1114112i64);
+            i = i + 1i64;
+        }
+        if ((i >= b.len) || (i == first) || (!(raw allowed(c)))) { pass bad; }
+        pass Reference{ c: c, next: i + 1i64 };
+    }
+    if (raw has(b, at, "&lt;")) { pass Reference{ c: 60i64, next: at + 4i64 }; }
+    if (raw has(b, at, "&gt;")) { pass Reference{ c: 62i64, next: at + 4i64 }; }
+    if (raw has(b, at, "&amp;")) { pass Reference{ c: 38i64, next: at + 5i64 }; }
+    if (raw has(b, at, "&quot;")) { pass Reference{ c: 34i64, next: at + 6i64 }; }
+    if (raw has(b, at, "&apos;")) { pass Reference{ c: 39i64, next: at + 6i64 }; }
+    pass bad;
+};
+
+#[derive(Copy)]
+struct:Decoded = { bool:ok; int64:to; };        // where the text ends that was written, or where the error is
+
+// Replaces b[from...to] by what it means, and writes it to b[into...], which is not behind it. A reference is never shorter than its character. In attributes
+// every kind of white space is a space; elsewhere all ends of lines are the same.
+func:decode = Decoded(uint8[]:b, int64:into, int64:from, int64:to, bool:attribute) never fails {
+    int64:w = into;
+    int64:i = from;
+    while (i < to) decreases (to - i) {
+        uint8:c = b[i];
+        if (c == 38u8) {
+            Reference:r = raw reference(b[0i64...to], i);
+            if (r.c < 0i64) { pass Decoded{ ok: false, to: i }; }
+            w = w + (raw put_utf8(b, w, r.c));
+            i = r.next;
+        } else {
+            if (c == 13u8) {
+                if (i + 1i64 < to) { if (b[i + 1i64] == 10u8) { i = i + 1i64; } }
+                c = 10u8;
+            }
+            if (attribute && ((c == 10u8) || (c == 9u8))) { c = 32u8; }
+            b[w] = c;
+            w = w + 1i64;
+            i = i + 1i64;
+        }
+    }
+    pass Decoded{ ok: true, to: w };
+};
+
+// Whether b[from...to] has something to decode.
+func:is_plain = bool(fixed uint8[]:b, int64:from, int64:to) never fails {
+    int64:i = from;
+    while (i < to) decreases (to - i) {
+        if ((b[i] == 38u8) || (b[i] < 32u8)) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+func:space_named = Space(fixed uint8[]:b, int64:from, int64:to) never fails {
+    if (raw text_is(b, from, to, "http://www.w3.org/2000/svg")) { pass Space.Svg; }
+    if (raw text_is(b, from, to, "http://www.w3.org/1999/xlink")) { pass Space.Xlink; }
+    if (raw text_is(b, from, to, "http://www.w3.org/XML/1998/namespace")) { pass Space.Xml; }
+    if (raw text_is(b, from, to, "http://www.w3.org/2001/XInclude")) { pass Space.Include; }
+    pass Space.Other;
+};
+
+func:put_space = NIL(XmlTree->:x, NameSpace:s) never fails {
+    if (x.space_count < x.spaces.count) { x.spaces[x.space_count] = s; } else { drop list_push(@x.spaces, s); }
+    x.space_count = x.space_count + 1i64;
+    pass NIL;
+};
+
+// The last declaration of the prefix b[from...from + len], or -1.
+func:space_of = int64(fixed uint8[]:b, XmlTree->:x, int64:from, int64:len) never fails {
+    int64:i = x.space_count;
+    while (i > 0i64) decreases i {
+        i = i - 1i64;
+        NameSpace:s = x.spaces[i];
+        if (s.len == len) { if (raw same_text(b, s.from, from, len)) { pass i; } }
+    }
+    pass -1i64;
+};
+
+// Reads the name at `at` and the value behind it into raw_attrs. What is behind them.
+func:read_attribute = int64(uint8[]:b, XmlTree->:x, int64:at, SvgBudget:budget) never fails {
+    if (x.raw_count >= budget.max_attrs_per_elem) { pass (raw wrong(x, SvgError.BudgetExceeded, at)); }
+    int64:to = raw past_name(b, at);
+    if (to == at) { pass (raw malformed(x, at)); }
+    int64:colon = -1i64;
+    int64:hash = 0i64;
+    int64:i = at;
+    while (i < to) decreases (to - i) {
+        if (b[i] == 58u8) {
+            if ((colon >= 0i64) || (i == at) || (i + 1i64 == to)) { pass (raw malformed(x, i)); }
+            if (!(raw begins_name(b[i + 1i64]))) { pass (raw malformed(x, i)); }
+            colon = i;
+            hash = 0i64;
+        } else { hash = ((hash * 1000003i64) + (b[i] => int64)) & 1099511627775i64; }
+        i = i + 1i64;
+    }
+    i = raw past_space(b, to);
+    if (i >= b.len) { pass (raw malformed(x, i)); }
+    if (b[i] != 61u8) { pass (raw malformed(x, i)); }
+    i = raw past_space(b, i + 1i64);
+    if (i >= b.len) { pass (raw malformed(x, i)); }
+    uint8:quote = b[i];
+    if ((quote != 34u8) && (quote != 39u8)) { pass (raw malformed(x, i)); }
+    int64:from = i + 1i64;
+    i = from;
+    bool:plain = true;
+    while (i < b.len) decreases (b.len - i) {
+        uint8:c = b[i];
+        if (c == quote) { break; }
+        if (c == 60u8) { pass (raw malformed(x, i)); }
+        if ((c == 38u8) || (c < 32u8)) { plain = false; }
+        i = i + 1i64;
+    }
+    if (i >= b.len) { pass (raw malformed(x, i)); }
+    int64:end_at = i;
+    if (!plain) {
+        Decoded:d = raw decode(b, from, from, i, true);
+        if (!d.ok) { pass (raw malformed(x, d.to)); }
+        end_at = d.to;
+    }
+    RawAttr:a = RawAttr{ at: at, colon: colon, to: to, hash: hash, from: from, end_at: end_at };
+    if (x.raw_count < x.raw_attrs.count) { x.raw_attrs[x.raw_count] = a; } else { drop list_push(@x.raw_attrs, a); }
+    x.raw_count = x.raw_count + 1i64;
+    pass i + 1i64;
+};
+
+// xmlns="..." and xmlns:prefix="..." among the attributes. They hold for the whole element, its own name included.
+func:declare_spaces = NIL(fixed uint8[]:b, XmlTree->:x) never fails {
+    int64:i = 0i64;
+    while (i < x.raw_count) decreases (x.raw_count - i) {
+        RawAttr:a = x.raw_attrs[i];
+        bool:default = ((a.colon < 0i64) && (raw text_is(b, a.at, a.to, "xmlns")));
+        bool:named = false;
+        if (a.colon >= 0i64) { named = raw text_is(b, a.at, a.colon, "xmlns"); }
+        if (default || named) {
+            if (x.space_count >= MAX_SPACES) {
+                discard(raw wrong(x, SvgError.BudgetExceeded, a.at));
+                pass NIL;
+            }
+            if (named && (a.from == a.end_at)) {
+                discard(raw malformed(x, a.at));
+                pass NIL;
+            }
+            drop put_space(x, NameSpace{ from: is (named) : a.colon + 1i64 : a.at, len: is (named) : a.to - (a.colon + 1i64) : 0i64,
+                                         kind: raw space_named(b, a.from, a.end_at), uri: a.from, uri_to: a.end_at });
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+#[derive(Copy)]
+struct:Where = { bool:ok; Space:kind; int64:uri; int64:uri_to; };
+
+// What a prefix stands for.
+func:look_up = Where(fixed uint8[]:b, XmlTree->:x, int64:from, int64:len) never fails {
+    int64:s = raw space_of(b, x, from, len);
+    if (s >= 0i64) { pass Where{ ok: true, kind: x.spaces[s].kind, uri: x.spaces[s].uri, uri_to: x.spaces[s].uri_to }; }
+    if (raw text_is(b, from, from + len, "xml")) { pass Where{ ok: true, kind: Space.Xml, uri: 0i64, uri_to: 0i64 }; }
+    pass Where{ ok: false, kind: Space.Other, uri: 0i64, uri_to: 0i64 };
+};
+
+// Whether two attributes have the same name: the same letters, in the same name space.
+func:same_name = bool(fixed uint8[]:b, XmlTree->:x, RawAttr:p, RawAttr:q) never fails {
+    if (p.hash != q.hash) { pass false; }
+    int64:p_from = is (p.colon < 0i64) : p.at : p.colon + 1i64;
+    int64:q_from = is (q.colon < 0i64) : q.at : q.colon + 1i64;
+    if ((p.to - p_from != q.to - q_from) || ((p.colon < 0i64) != (q.colon < 0i64))) { pass false; }
+    if (!(raw same_text(b, p_from, q_from, p.to - p_from))) { pass false; }
+    if (p.colon < 0i64) { pass true; }
+    Where:u = raw look_up(b, x, p.at, p.colon - p.at);
+    Where:v = raw look_up(b, x, q.at, q.colon - q.at);
+    if (u.kind != v.kind) { pass false; }
+    if (u.uri_to - u.uri != v.uri_to - v.uri) { pass false; }
+    pass (raw same_text(b, u.uri, v.uri, u.uri_to - u.uri));
+};
+
+// Which attribute a name is here, or 0: names without a prefix, xlink:href, xml:space and xml:lang.
+func:meaning = int64(fixed uint8[]:b, XmlTree->:x, RawAttr:a) never fails {
+    if (a.colon < 0i64) {
+        int64:n = raw attribute_named(b, a.at, a.to, false);
+        pass (is ((n == ATTR_SPACE) || ((n > LAST_PRESENTATION) && (n <= LAST_PROPERTY))) : 0i64 : n);
+    }
+    Where:w = raw look_up(b, x, a.at, a.colon - a.at);
+    int64:from = a.colon + 1i64;
+    if (w.kind == Space.Xlink) { pass (is (raw text_is(b, from, a.to, "href")) : -ATTR_HREF : 0i64); }
+    if (w.kind == Space.Xml) {
+        if (raw text_is(b, from, a.to, "space")) { pass ATTR_SPACE; }
+        if (raw text_is(b, from, a.to, "lang")) { pass ATTR_LANG; }
+    }
+    pass 0i64;
+};
+
+// Checks the attributes of an element, and keeps those that mean something when `keep` is true.
+func:take_attributes = NIL(fixed uint8[]:b, XmlTree->:x, bool:keep) never fails {
+    int64:other = -1i64;        // an xlink:href, which counts when there is no href
+    bool:href = false;
+    int64:i = 0i64;
+    while (i < x.raw_count) decreases (x.raw_count - i) {
+        RawAttr:a = x.raw_attrs[i];
+        if (a.colon >= 0i64) {
+            Where:w = raw look_up(b, x, a.at, a.colon - a.at);
+            if ((!w.ok) && (!(raw text_is(b, a.at, a.colon, "xmlns")))) {
+                discard(raw malformed(x, a.at));
+                pass NIL;
+            }
+        }
+        int64:k = 0i64;
+        while (k < i) decreases (i - k) {
+            if (raw same_name(b, x, x.raw_attrs[k], a)) {
+                discard(raw malformed(x, a.at));
+                pass NIL;
+            }
+            k = k + 1i64;
+        }
+        if (keep) {
+            int64:name = raw meaning(b, x, a);
+            if (name == ATTR_HREF) { href = true; }
+            if (name < 0i64) { other = i; }
+            if (name > 0i64) { drop list_push(@x.attrs, XmlAttr{ name: name, from: a.from, to: a.end_at }); }
+        }
+        i = i + 1i64;
+    }
+    if ((other >= 0i64) && (!href)) { drop list_push(@x.attrs, XmlAttr{ name: ATTR_HREF, from: x.raw_attrs[other].from, to: x.raw_attrs[other].end_at }); }
+    pass NIL;
+};
+
+// Puts a node behind the others, as the last child of the innermost open element.
+func:add_node = int64(XmlTree->:x, XmlNode:n) never fails {
+    int64:i = x.nodes.count;
+    if (x.open_count > 0i64) {
+        OpenTag:p = x.open[x.open_count - 1i64];
+        if (p.last >= 0i64) { x.nodes[p.last].next = i; } else { x.nodes[p.node].first = i; }
+        x.open[x.open_count - 1i64].last = i;
+    }
+    drop list_push(@x.nodes, n);
+    pass i;
+};
+
+func:says_text = bool(int64:tag, bool:in_text) pure never fails {
+    pass ((tag == TAG_TEXT) || (tag == TAG_STYLE) || (in_text && ((tag == TAG_TSPAN) || (tag == TAG_A) || (tag == TAG_TEXT_PATH) || (tag == TAG_TREF) || (tag == TAG_SWITCH))));
+};
+
+// The element whose name begins at `at`, up to the > of its tag.
+func:open_tag = int64(uint8[]:b, XmlTree->:x, int64:at, SvgBudget:budget, int64:room) never fails {
+    int64:to = raw past_name(b, at);
+    if (to == at) { pass (raw malformed(x, at)); }
+    if (x.open_count >= budget.max_xml_depth) { pass (raw wrong(x, SvgError.BudgetExceeded, at - 1i64)); }
+    int64:spaces = x.space_count;
+    x.raw_count = 0i64;
+    int64:i = to;
+    bool:empty = false;
+    while (i < b.len) decreases (b.len - i) {
+        int64:next = raw past_space(b, i);
+        if (next >= b.len) { break; }
+        if (b[next] == 62u8) {
+            i = next;
+            break;
+        }
+        if (b[next] == 47u8) {
+            if (next + 1i64 >= b.len) { pass (raw malformed(x, next)); }
+            if (b[next + 1i64] != 62u8) { pass (raw malformed(x, next)); }
+            empty = true;
+            i = next + 1i64;
+            break;
+        }
+        if (next == i) { pass (raw malformed(x, i)); }          // no space before an attribute
+        i = raw read_attribute(b, x, next, budget);
+    }
+    if (x.status.code != SvgError.None) { pass i; }
+    if (i >= b.len) { pass (raw malformed(x, b.len)); }
+    if (b[i] != 62u8) { pass (raw malformed(x, b.len)); }
+
+    drop declare_spaces(b, x);
+    if (x.status.code != SvgError.None) { pass i; }
+    int64:colon = at;
+    while (colon < to) decreases (to - colon) {
+        if (b[colon] == 58u8) { break; }
+        colon = colon + 1i64;
+    }
+    int64:local = at;
+    if (colon < to) {
+        local = colon + 1i64;
+        if ((colon == at) || (local == to)) { pass (raw malformed(x, at)); }
+        if (!(raw begins_name(b[local]))) { pass (raw malformed(x, at)); }
+        int64:c = local;
+        while (c < to) decreases (to - c) { if (b[c] == 58u8) { pass (raw malformed(x, c)); } c = c + 1i64; }
+    }
+    Where:w = raw look_up(b, x, at, local - at - (is (local > at) : 1i64 : 0i64));
+    if ((!w.ok) && (local > at)) { pass (raw malformed(x, at)); }
+
+    bool:inside = (x.open_count > 0i64);
+    OpenTag:p = OpenTag{ from: 0i64, to: 0i64, node: -1i64, last: -1i64, spaces: 0i64, says: false };
+    if (inside) { p = x.open[x.open_count - 1i64]; }
+    int64:tag = is (w.kind == Space.Svg) : raw tag_named(b, local, to) : 0i64;
+    // Unknown elements of SVG are kept, but not what is in them
+    bool:keep = ((w.kind == Space.Svg) && ((!inside) || (p.node >= 0i64)));
+    int64:first = x.attrs.count;
+    drop take_attributes(b, x, keep);
+    if (x.status.code != SvgError.None) { pass i; }
+    if (w.kind == Space.Include) { pass (raw wrong(x, SvgError.ForbiddenXml, at - 1i64)); }
+    if ((!inside) && (tag != TAG_SVG)) { pass (raw wrong(x, SvgError.NotSvg, at - 1i64)); }
+    int64:node = -1i64;
+    if (keep) {
+        if (x.nodes.count >= room) { pass (raw wrong(x, SvgError.BudgetExceeded, at - 1i64)); }
+        XmlNode:n = XmlNode{ tag: tag, parent: p.node, first: -1i64, next: -1i64, attrs: first, attr_count: x.attrs.count - first, from: 0i64, to: 0i64, at: at - 1i64 - x.start };
+        node = raw add_node(x, n);
+    }
+    if (empty) {
+        x.space_count = spaces;
+    } else {
+        OpenTag:o = OpenTag{ from: at, to: to, node: is (tag > 0i64) : node : -1i64, last: -1i64, spaces: spaces, says: raw says_text(tag, p.says) };
+        if (x.open_count < x.open.count) { x.open[x.open_count] = o; } else { drop list_push(@x.open, o); }
+        x.open_count = x.open_count + 1i64;
+    }
+    pass i + 1i64;
+};
+
+// </name>, where the name begins at `at`.
+func:close_tag = int64(fixed uint8[]:b, XmlTree->:x, int64:at) never fails {
+    int64:to = raw past_name(b, at);
+    int64:stop = raw past_space(b, to);
+    if ((to == at) || (stop >= b.len) || (x.open_count == 0i64)) { pass (raw malformed(x, at)); }
+    if (b[stop] != 62u8) { pass (raw malformed(x, stop)); }
+    OpenTag:o = x.open[x.open_count - 1i64];
+    if (o.to - o.from != to - at) { pass (raw malformed(x, at)); }
+    if (!(raw same_text(b, o.from, at, to - at))) { pass (raw malformed(x, at)); }
+    x.space_count = o.spaces;
+    x.open_count = x.open_count - 1i64;
+    pass stop + 1i64;
+};
+
+// The text b[from...to] inside of the innermost open element, which goes behind text that is already its last child.
+func:add_text = NIL(uint8[]:b, XmlTree->:x, int64:from, int64:to, bool:literal, int64:room) never fails {
+    if (from >= to) { pass NIL; }
+    OpenTag:p = x.open[x.open_count - 1i64];
+    if ((!p.says) || (p.node < 0i64)) {
+        // Only checked
+        if (!literal) {
+            int64:i = from;
+            while (i < to) decreases (to - i) {
+                int64:next = i + 1i64;
+                if (b[i] == 38u8) {
+                    Reference:r = raw reference(b[0i64...to], i);
+                    if (r.c < 0i64) {
+                        discard(raw malformed(x, i));
+                        pass NIL;
+                    }
+                    next = r.next;
+                }
+                i = next;
+            }
+        }
+        pass NIL;
+    }
+    int64:node = p.last;
+    if (node >= 0i64) { if (x.nodes[node].tag != TEXT_NODE) { node = -1i64; } }
+    int64:into = is (node >= 0i64) : x.nodes[node].to : from;
+    int64:w = into;
+    if (literal) {
+        int64:i = from;
+        while (i < to) decreases (to - i) {
+            // The ends of lines are the same here too
+            bool:pair = false;
+            if ((b[i] == 13u8) && (i + 1i64 < to)) { pair = (b[i + 1i64] == 10u8); }
+            if (!pair) {
+                b[w] = is (b[i] == 13u8) : 10u8 : b[i];
+                w = w + 1i64;
+            }
+            i = i + 1i64;
+        }
+    } else {
+        Decoded:d = raw decode(b, into, from, to, false);
+        if (!d.ok) {
+            discard(raw malformed(x, d.to));
+            pass NIL;
+        }
+        w = d.to;
+    }
+    if (node >= 0i64) {
+        x.nodes[node].to = w;
+    } else {
+        if (x.nodes.count >= room) {
+            discard(raw wrong(x, SvgError.BudgetExceeded, from));
+            pass NIL;
+        }
+        XmlNode:n = XmlNode{ tag: TEXT_NODE, parent: p.node, first: -1i64, next: -1i64, attrs: 0i64, attr_count: 0i64, from: into, to: w, at: from - x.start };
+        discard(raw add_node(x, n));
+    }
+    pass NIL;
+};
+
+// <!DOCTYPE, which begins at `at`. A document that declares anything of its own is refused, and what others declare is never read.
+func:document_type = int64(fixed uint8[]:b, XmlTree->:x, int64:at) never fails {
+    int64:i = at + 9i64;
+    while (i < b.len) decreases (b.len - i) {
+        uint8:c = b[i];
+        if (c == 62u8) { pass i + 1i64; }
+        if (c == 91u8) { pass (raw wrong(x, SvgError.ForbiddenXml, i)); }
+        if ((c == 34u8) || (c == 39u8)) {
+            int64:k = i + 1i64;
+            while (k < b.len) decreases (b.len - k) {
+                if (b[k] == c) { break; }
+                k = k + 1i64;
+            }
+            i = k;
+        }
+        i = i + 1i64;
+    }
+    pass (raw malformed(x, at));
+};
+
+// Everything that begins with <! or <?. `stage` is 0 before the root, 1 in it, and 2 behind it.
+func:other_markup = int64(uint8[]:b, XmlTree->:x, int64:at, int64:stage, bool:typed, int64:room) never fails {
+    if (raw has(b, at, "<!--")) {
+        int64:stop = raw past(b, at + 4i64, "--");
+        if (stop < 0i64) { pass (raw malformed(x, at)); }
+        if (stop >= b.len) { pass (raw malformed(x, at)); }
+        if (b[stop] != 62u8) { pass (raw malformed(x, stop - 2i64)); }
+        pass stop + 1i64;
+    }
+    if (raw has(b, at, "<?")) {
+        int64:name = raw past_name(b, at + 2i64);
+        int64:stop = raw past(b, name, "?>");
+        if ((stop < 0i64) || (name == at + 2i64)) { pass (raw malformed(x, at)); }
+        if (stop > name + 2i64) { if (!(raw is_space(b[name]))) { pass (raw malformed(x, name)); } }
+        int64:i = at + 2i64;
+        while (i < name) decreases (name - i) {
+            if (b[i] == 58u8) { pass (raw malformed(x, i)); }           // name spaces are for elements and attributes
+            i = i + 1i64;
+        }
+        if ((name - at == 5i64) && (raw has(b, at, "<?xml")) && (at > x.start)) { pass (raw malformed(x, at)); }     // the declaration can only be first
+        pass stop;
+    }
+    if (raw has(b, at, "<![CDATA[")) {
+        int64:stop = raw past(b, at + 9i64, "]]>");
+        if ((stop < 0i64) || (stage != 1i64)) { pass (raw malformed(x, at)); }
+        drop add_text(b, x, at + 9i64, stop - 3i64, true, room);
+        pass stop;
+    }
+    if ((raw has(b, at, "<!DOCTYPE")) && (stage == 0i64) && (!typed)) { pass (raw document_type(b, x, at)); }
+    if ((raw has(b, at, "<!ENTITY")) || (raw has(b, at, "<!ELEMENT")) || (raw has(b, at, "<!ATTLIST")) || (raw has(b, at, "<!NOTATION"))) {
+        pass (raw wrong(x, SvgError.ForbiddenXml, at));
+    }
+    pass (raw malformed(x, at));
+};
+
+// Reads the document text[from...], and puts its elements behind those of others. Its root is the first of the new ones. The text is changed where it says something
+// in another way than it means it. x.status says how it went.
+pub func:parse_hardened_svg_xml = NIL(uint8[]:text, int64:from, XmlTree->:x, SvgBudget:budget) never fails {
+    uint8[]:b = text;
+    int64:to = b.len;
+    int64:room = budget.max_xml_nodes;
+    x.start = from;
+    x.status = SVG_FINE;
+    x.open_count = 0i64;
+    x.space_count = 0i64;
+    int64:stage = 0i64;
+    bool:typed = false;
+    int64:at = from;
+    while (at < to) decreases (to - at) {
+        if (b[at] != 60u8) {
+            int64:stop = at + 1i64;
+            bool:blank = raw is_space(b[at]);
+            while (stop < to) decreases (to - stop) {
+                if (b[stop] == 60u8) { break; }
+                if (!(raw is_space(b[stop]))) {
+                    blank = false;
+                    if ((b[stop] == 62u8) && (stop >= at + 2i64)) { if ((b[stop - 1i64] == 93u8) && (b[stop - 2i64] == 93u8)) { discard(raw malformed(x, stop - 2i64)); } }
+                }
+                stop = stop + 1i64;
+            }
+            if (stage == 1i64) { drop add_text(b, x, at, stop, false, room); }
+            else if (!blank) { discard(raw malformed(x, at)); }
+            at = stop;
+        } else {
+            uint8:c = is (at + 1i64 < to) : b[at + 1i64] : 0u8;
+            if (c == 47u8) {
+                at = raw close_tag(b, x, at + 2i64);
+                if (x.open_count == 0i64) { stage = 2i64; }
+            }
+            else if ((c == 33u8) || (c == 63u8)) {
+                if (raw has(b, at, "<!DOCTYPE")) {
+                    at = raw other_markup(b, x, at, stage, typed, room);
+                    typed = true;
+                } else { at = raw other_markup(b, x, at, stage, typed, room); }
+            }
+            else {
+                if (stage == 2i64) { discard(raw malformed(x, at)); }
+                else {
+                    at = raw open_tag(b, x, at + 1i64, budget, room);
+                    stage = is (x.open_count > 0i64) : 1i64 : 2i64;
+                }
+            }
+        }
+        if (x.status.code != SvgError.None) { pass NIL; }
+    }
+    if (stage != 2i64) { discard(raw malformed(x, to)); }
+    pass NIL;
+};
+
+// The place of an attribute of a node in x.attrs, or -1.
+pub func:attribute_of = int64(XmlTree->:x, int64:node, int64:name) never fails {
+    XmlNode:n = x.nodes[node];
+    int64:i = 0i64;
+    while (i < n.attr_count) decreases (n.attr_count - i) {
+        if (x.attrs[n.attrs + i].name == name) { pass n.attrs + i; }
+        i = i + 1i64;
+    }
+    pass -1i64;
+};

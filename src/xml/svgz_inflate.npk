@@ -1,0 +1,205 @@
+mod:svgz_inflate;
+
+// From the bytes of a file to text in UTF-8: unpacks .svgz, reads ISO-8859-1, and lets nothing through that XML doesn't allow in a text.
+use "../contracts/ext_ports.npk".*;
+use "../contracts/svg_types.npk".*;
+use "../geom/fixed_math.npk".*;
+
+// The texts of a document and of those in it, one behind the other. Each text is a copy: it may be changed.
+pub struct:TextStore = { buffer:bytes; int64:used; };
+
+pub func:text_store = TextStore() never fails { pass TextStore{ bytes: buffer_new(65536i64), used: 0i64 }; };
+
+pub func:make_room = NIL(TextStore->:t, int64:n) never fails {
+    if (n > t.bytes.len - t.used) {
+        buffer:more = buffer_new(raw max64(t.used + n, 2i64 * t.bytes.len));
+        int64:i = 0i64;
+        while (i < t.used) decreases (t.used - i) { more[i] = t.bytes[i]; i = i + 1i64; }
+        t.bytes = move(more);
+    }
+    pass NIL;
+};
+
+#[derive(Copy)]
+enum:Encoding = { Utf8; Latin1; Other; };
+
+func:small = uint8(uint8:c) pure never fails { pass (is ((c >= 65u8) && (c <= 90u8)) : c + 32u8 : c); };
+
+func:is_label = bool(fixed uint8[]:b, int64:from, int64:to, string:name) never fails {
+    fixed uint8[]:n = string_bytes(name);
+    if (to - from != n.len) { pass false; }
+    int64:i = 0i64;
+    while (i < n.len) decreases (n.len - i) {
+        if ((raw small(b[from + i])) != n[i]) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+func:is_space = bool(uint8:c) pure never fails { pass ((c == 32u8) || (c == 10u8) || (c == 9u8) || (c == 13u8)); };
+
+// What the XML declaration at the beginning says. UTF-8 when there is none.
+func:declared = Encoding(fixed uint8[]:b) never fails {
+    int64:stop = raw min64(b.len, 1024i64);
+    if (stop < 20i64) { pass Encoding.Utf8; }
+    if ((b[0i64] != 60u8) || (b[1i64] != 63u8) || (b[2i64] != 120u8) || (b[3i64] != 109u8) || (b[4i64] != 108u8)) { pass Encoding.Utf8; }
+    int64:i = 5i64;
+    while (i + 9i64 < stop) decreases (stop - i) {
+        if (b[i] == 63u8) { pass Encoding.Utf8; }
+        if (b[i] == 101u8) {
+            if (raw is_label(b, i, i + 8i64, "encoding")) { break; }
+        }
+        i = i + 1i64;
+    }
+    i = i + 8i64;
+    while (i < stop) decreases (stop - i) {
+        if ((!(raw is_space(b[i]))) && (b[i] != 61u8)) { break; }
+        i = i + 1i64;
+    }
+    if (i >= stop) { pass Encoding.Utf8; }
+    uint8:quote = b[i];
+    int64:from = i + 1i64;
+    int64:to = from;
+    while (to < stop) decreases (stop - to) {
+        if (b[to] == quote) { break; }
+        to = to + 1i64;
+    }
+    if (to >= stop) { pass Encoding.Other; }
+    if ((raw is_label(b, from, to, "utf-8")) || (raw is_label(b, from, to, "utf8")) || (raw is_label(b, from, to, "us-ascii"))) { pass Encoding.Utf8; }
+    if ((raw is_label(b, from, to, "iso-8859-1")) || (raw is_label(b, from, to, "latin1")) || (raw is_label(b, from, to, "windows-1252"))) { pass Encoding.Latin1; }
+    pass Encoding.Other;
+};
+
+// What the bytes 0x80 to 0x9F are where files say ISO-8859-1: those of Windows-1252, as in all browsers.
+fixed uint16[32]:WINDOWS = [
+    8364u16, 129u16, 8218u16, 402u16, 8222u16, 8230u16, 8224u16, 8225u16, 710u16, 8240u16, 352u16, 8249u16, 338u16, 141u16, 381u16, 143u16,
+    144u16, 8216u16, 8217u16, 8220u16, 8221u16, 8226u16, 8211u16, 8212u16, 732u16, 8482u16, 353u16, 8250u16, 339u16, 157u16, 382u16, 376u16];
+
+// Writes a character at `at`, where there is room, and says how many bytes it has.
+pub func:put_utf8 = int64(uint8[]:to, int64:at, int64:c) never fails {
+    if (c < 128i64) {
+        to[at] = c =>! uint8;
+        pass 1i64;
+    }
+    if (c < 2048i64) {
+        to[at] = (192i64 | (c >> 6i64)) =>! uint8;
+        to[at + 1i64] = (128i64 | (c & 63i64)) =>! uint8;
+        pass 2i64;
+    }
+    if (c < 65536i64) {
+        to[at] = (224i64 | (c >> 12i64)) =>! uint8;
+        to[at + 1i64] = (128i64 | ((c >> 6i64) & 63i64)) =>! uint8;
+        to[at + 2i64] = (128i64 | (c & 63i64)) =>! uint8;
+        pass 3i64;
+    }
+    to[at] = (240i64 | ((c >> 18i64) & 7i64)) =>! uint8;
+    to[at + 1i64] = (128i64 | ((c >> 12i64) & 63i64)) =>! uint8;
+    to[at + 2i64] = (128i64 | ((c >> 6i64) & 63i64)) =>! uint8;
+    to[at + 3i64] = (128i64 | (c & 63i64)) =>! uint8;
+    pass 4i64;
+};
+
+// A character that XML allows: no control character but tab and line ends, no surrogate, and neither U+FFFE nor U+FFFF.
+pub func:allowed = bool(int64:c) pure never fails {
+    if (c < 32i64) { pass ((c == 9i64) || (c == 10i64) || (c == 13i64)); }
+    if (c < 55296i64) { pass true; }
+    pass (((c >= 57344i64) && (c < 65534i64)) || ((c >= 65536i64) && (c < 1114112i64)));
+};
+
+func:follows = bool(uint8:c) pure never fails { pass ((c & 192u8) == 128u8); };
+
+// The first byte of b that begins no allowed character in UTF-8, or b.len.
+pub func:good_until = int64(fixed uint8[]:b) never fails {
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        uint8:c = b[i];
+        if (c < 128u8) {
+            if ((c < 32u8) && (c != 10u8) && (c != 13u8) && (c != 9u8)) { pass i; }
+            i = i + 1i64;
+        } else {
+            int64:left = b.len - i;
+            if (c < 224u8) {
+                if ((c < 194u8) || (left < 2i64)) { pass i; }
+                if (!(raw follows(b[i + 1i64]))) { pass i; }
+                i = i + 2i64;
+            } else {
+                if (c < 240u8) {
+                    if (left < 3i64) { pass i; }
+                    if ((!(raw follows(b[i + 1i64]))) || (!(raw follows(b[i + 2i64])))) { pass i; }
+                    int64:u = ((c & 15u8) => int64) << 12i64 | ((b[i + 1i64] & 63u8) => int64) << 6i64 | ((b[i + 2i64] & 63u8) => int64);
+                    if ((u < 2048i64) || (!(raw allowed(u)))) { pass i; }
+                    i = i + 3i64;
+                } else {
+                    if (left < 4i64) { pass i; }
+                    if ((!(raw follows(b[i + 1i64]))) || (!(raw follows(b[i + 2i64]))) || (!(raw follows(b[i + 3i64])))) { pass i; }
+                    int64:u = ((c & 15u8) => int64) << 18i64 | ((b[i + 1i64] & 63u8) => int64) << 12i64 | ((b[i + 2i64] & 63u8) => int64) << 6i64 | ((b[i + 3i64] & 63u8) => int64);
+                    if ((u < 65536i64) || (!(raw allowed(u)))) { pass i; }
+                    i = i + 4i64;
+                }
+            }
+        }
+    }
+    pass b.len;
+};
+
+// b without a byte-order mark and in UTF-8, behind the other texts of the store.
+func:take_text = SvgStatus(fixed uint8[]:b, int64:most, TextStore->:t) never fails {
+    int64:from = 0i64;
+    if (b.len >= 2i64) {
+        // Two bytes for each character, or four: the mark says it, or that one of the first two is 0
+        if (((b[0i64] == 254u8) && (b[1i64] == 255u8)) || ((b[0i64] == 255u8) && (b[1i64] == 254u8)) || (b[0i64] == 0u8) || (b[1i64] == 0u8)) {
+            pass SvgStatus{ code: SvgError.UnsupportedEncoding, at: 0i64 };
+        }
+        if (b.len >= 3i64) { if ((b[0i64] == 239u8) && (b[1i64] == 187u8) && (b[2i64] == 191u8)) { from = 3i64; } }
+    }
+    fixed uint8[]:s = b[from...b.len];
+    Encoding:how = raw declared(s);
+    int64:at = t.used;
+    if (how == Encoding.Latin1) {
+        int64:i = 0i64;
+        drop make_room(t, s.len);
+        while (i < s.len) decreases (s.len - i) {
+            int64:c = s[i] => int64;
+            if ((c >= 128i64) && (c < 160i64)) { c = WINDOWS[c - 128i64] => int64; }
+            if (!(raw allowed(c))) { pass SvgStatus{ code: SvgError.MalformedXml, at: at - t.used }; }
+            if (t.bytes.len - at < 4i64) { drop make_room(t, (at - t.used) + 4i64); }
+            at = at + (raw put_utf8(t.bytes[0i64...t.bytes.len], at, c));
+            i = i + 1i64;
+        }
+        if (at - t.used > most) { pass SvgStatus{ code: SvgError.BudgetExceeded, at: most }; }
+        t.used = at;
+        pass SVG_FINE;
+    }
+    int64:good = raw good_until(s);
+    if (how == Encoding.Other) {
+        // Whatever it is called, a text that has only ASCII is the same in UTF-8
+        int64:i = 0i64;
+        while (i < s.len) decreases (s.len - i) {
+            if (s[i] >= 128u8) { pass SvgStatus{ code: SvgError.UnsupportedEncoding, at: 0i64 }; }
+            i = i + 1i64;
+        }
+    }
+    if (good < s.len) { pass SvgStatus{ code: SvgError.MalformedXml, at: good }; }
+    drop make_room(t, s.len);
+    int64:i = 0i64;
+    while (i < s.len) decreases (s.len - i) { t.bytes[at + i] = s[i]; i = i + 1i64; }
+    t.used = at + s.len;
+    pass SVG_FINE;
+};
+
+// Puts the text of an SVG file, packed with gzip or not, behind the others of the store. t.used is then its end.
+pub func:unwrap_svg_or_svgz_utf8 = SvgStatus(fixed uint8[]:bytes, SvgBudget:b, TextStore->:t) never fails {
+    if (bytes.len >= 2i64) {
+        if ((bytes[0i64] == 31u8) && (bytes[1i64] == 139u8)) {
+            int64:n = raw unpacked_length(bytes);
+            if (n < 0i64) { pass SvgStatus{ code: SvgError.BadCompression, at: 0i64 }; }
+            if ((n > b.max_input_bytes) || ((n > RATIO_FROM) && (n > bytes.len * MAX_RATIO))) { pass SvgStatus{ code: SvgError.CompressionBomb, at: 0i64 }; }
+            buffer:whole = buffer_new(n);
+            SvgError:r = raw unpack_gzip(bytes, whole[0i64...n]);
+            if (r != SvgError.None) { pass SvgStatus{ code: r, at: 0i64 }; }
+            pass (raw take_text(whole[0i64...n], b.max_input_bytes, t));
+        }
+    }
+    if (bytes.len > b.max_input_bytes) { pass SvgStatus{ code: SvgError.BudgetExceeded, at: b.max_input_bytes }; }
+    pass (raw take_text(bytes, b.max_input_bytes, t));
+};
