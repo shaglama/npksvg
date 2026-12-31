@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Generator: Adobe Illustrator 27.0.0, SVG Export Plug-In . SVG Version: 6.00 Build 0)  -->
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg version="1.1" id="Layer_1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" x="0px" y="0px"
+	 viewBox="0 0 160 120" style="enable-background:new 0 0 160 120;" xml:space="preserve">
+<style type="text/css">
+	.st0{fill:#F1F2F2;}
+	.st1{fill:none;stroke:#939598;stroke-width:0.5;stroke-miterlimit:10;}
+	.st2{clip-path:url(#SVGID_00000036247;);fill:#00AEEF;}
+	.st3{fill:url(#SVGID_1_);}
+	.st4{opacity:0.65;fill:#EC008C;}
+	.st5{fill:none;stroke:#231F20;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:10;stroke-dasharray:0,3.0193;}
+	.st6{clip-path:url(#SVGID_3_);}
+	.st7{fill:url(#SVGID_4_);stroke:#FFFFFF;stroke-width:0.75;}
+	.st8{display:none;}
+	.st9{display:inline;fill:#ED1C24;}
+</style>
+<rect class="st0" width="160" height="120"/>
+<g>
+	<line class="st1" x1="15.5" y1="20.5" x2="150.5" y2="20.5"/>
+	<line class="st1" x1="15.5" y1="45.5" x2="150.5" y2="45.5"/>
+	<line class="st1" x1="15.5" y1="70.5" x2="150.5" y2="70.5"/>
+	<polyline class="st1" points="15.5,10 15.5,95.5 150.5,95.5 	"/>
+</g>
+<linearGradient id="SVGID_1_" gradientUnits="userSpaceOnUse" x1="82.5" y1="95" x2="82.5" y2="29.8333">
+	<stop  offset="0" style="stop-color:#FFFFFF"/>
+	<stop  offset="0.1537" style="stop-color:#D8EFD9"/>
+	<stop  offset="0.6011" style="stop-color:#6DC17B"/>
+	<stop  offset="1" style="stop-color:#00A651"/>
+</linearGradient>
+<path class="st3" d="M15.5,95V72.3c8.7-1.9,13.1-18.2,25.4-17.6c12.6,0.6,13,20.9,27.4,18.8c13.2-1.9,12.8-35.3,28.6-41.5
+	c17.7-6.9,23.4,17.9,52.6,9.3V95H15.5z"/>
+<g>
+	<defs>
+		<path id="SVGID_2_" d="M34.7,84.8c-8.2,0-14.8-6.6-14.8-14.8s6.6-14.8,14.8-14.8S49.5,61.8,49.5,70S42.9,84.8,34.7,84.8z M34.7,62.4
+			c-4.2,0-7.6,3.4-7.6,7.6s3.4,7.6,7.6,7.6s7.6-3.4,7.6-7.6S38.9,62.4,34.7,62.4z"/>
+	</defs>
+	<clipPath id="SVGID_3_">
+		<use xlink:href="#SVGID_2_"  style="overflow:visible;"/>
+	</clipPath>
+	<g class="st6">
+		<radialGradient id="SVGID_4_" cx="30.3" cy="65.2" r="21.4" gradientTransform="matrix(1 0 0 1.1 0 -6.5)" gradientUnits="userSpaceOnUse">
+			<stop  offset="0" style="stop-color:#FFF200"/>
+			<stop  offset="1" style="stop-color:#F15A29"/>
+		</radialGradient>
+		<polygon class="st7" points="12,52 58,52 58,70 12,88 		"/>
+		<rect x="34.7" y="66" transform="matrix(0.9063 -0.4226 0.4226 0.9063 -29.4871 23.4186)" class="st4" width="22" height="22"/>
+	</g>
+</g>
+<path class="st5" d="M22.5,40.2c0,0,20.1-21.9,48-12.9s38,30.9,73,6.8"/>
+<g id="Layer_2" class="st8">
+	<rect x="60" y="60" class="st9" width="40" height="40"/>
+</g>
+<path class="st4" d="M121.5,58.5l3.7,7.5l8.3,1.2l-6,5.9l1.4,8.3l-7.4-3.9l-7.4,3.9l1.4-8.3l-6-5.9l8.3-1.2L121.5,58.5z"/>
+</svg>

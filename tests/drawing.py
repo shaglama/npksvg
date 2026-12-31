@@ -3,6 +3,7 @@ so that drawings can be compared with those of resvg."""
 
 import io
 
+import suite         # says where these are
 import numpy as np
 from PIL import Image
 

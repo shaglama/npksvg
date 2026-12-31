@@ -6,6 +6,7 @@ import math
 import random
 import struct
 
+import suite         # says where these are
 import numpy as np
 
 from assets import asset as folder

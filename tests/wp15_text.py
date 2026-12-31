@@ -8,6 +8,7 @@ import io
 from pathlib import Path
 import tempfile
 
+import suite         # says where these are
 from PIL import Image
 
 from compiler import FEATURES, compiled, program, shapes, svg

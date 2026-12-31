@@ -1,0 +1,114 @@
+mod:wp29_speed;
+
+// Does one thing again and again, for wp29_speed.py to take the time: wp29_speed WHAT TIMES FILE
+use "../src/api/npksvg_api.npk".*;
+use "./batch.npk".*;
+use "./words.npk".*;
+
+func:words_of = List<uint32>(fixed uint8[]:b, int64:from, int64:to) never fails {
+    List<uint32>:w = raw list_init::<uint32>((to - from) >> 2i64);
+    int64:i = from;
+    while (i + 4i64 <= to) decreases (to - i) {
+        drop list_push(@w, (b[i] => uint32) | ((b[i + 1i64] => uint32) << 8u32) | ((b[i + 2i64] => uint32) << 16u32) | ((b[i + 3i64] => uint32) << 24u32));
+        i = i + 4i64;
+    }
+    pass w;
+};
+
+// Compiles every drawing of the file. How many nodes there are in all, so that nothing is left out.
+func:compile_all = int64(fixed uint8[]:b, int64:times) never fails {
+    SvgCompileOptions:options = raw svg_options();
+    NoHooks:hooks = raw no_hooks();
+    int64:total = 0i64;
+    int64:n = 0i64;
+    while (n < times) decreases (times - n) {
+        int64:at = 0i64;
+        while (at < b.len) decreases (b.len - at) {
+            Case:c = raw case_at(b, at);
+            CompiledSvg:r = raw compile_svg_bytes(b[c.from...c.to], @options, @hooks);
+            if (r.status.code == SvgError.None) { total = total + (raw svg_info(r.words[0i64...r.words.count])).nodes; }
+            at = c.to;
+        }
+        n = n + 1i64;
+    }
+    pass total;
+};
+
+func:open_pack = int64(fixed uint32[]:pack, int64:times, bool:check) never fails {
+    int64:total = 0i64;
+    int64:n = 0i64;
+    while (n < times) decreases (times - n) {
+        total = total + (raw open_svg_pack(pack, check)).count;
+        n = n + 1i64;
+    }
+    pass total;
+};
+
+// Emits every drawing of a pack. With `check` each is fetched, and so validated, every time, and otherwise only once.
+func:emit_all = int64(fixed uint32[]:pack, int64:times, bool:check) never fails {
+    SvgPack:p = raw open_svg_pack(pack, false);
+    List<PackPart>:parts = raw list_init::<PackPart>(p.count);
+    int64:i = 0i64;
+    while (i < p.count) decreases (p.count - i) { drop list_push(@parts, raw pack_get(pack, p, i)); i = i + 1i64; }
+    SvgRows:r = raw svg_rows();
+    int64:total = 0i64;
+    int64:n = 0i64;
+    while (n < times) decreases (times - n) {
+        ThemeSlotPalette:theme = raw plain_palette(4278190080u32 + ((n & 255i64) =>! uint32));
+        i = 0i64;
+        while (i < parts.count) decreases (parts.count - i) {
+            PackPart:a = parts[i];
+            if (check) { a = raw pack_get(pack, p, i); }
+            SvgEmitted:e = raw emit_svg(pack[a.from...a.to], SvgViewport{ x: 0i64, y: 0i64, w: 1024i64, h: 1024i64, scale_120: 120i64 }, theme, SVG_ALL_CAPS, @r);
+            total = total + e.records;
+            i = i + 1i64;
+        }
+        n = n + 1i64;
+    }
+    pass total;
+};
+
+func:run = NIL(int64:what, int64:times, string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    int64:total = 0i64;
+    if (what == 0i64) { total = raw compile_all(b, times); }
+    else {
+        List<uint32>:w = raw words_of(b, 0i64, b.len);
+        fixed uint32[]:pack = w[0i64...w.count];
+        pick (what) {
+            (1i64) { total = raw open_pack(pack, times, false); },
+            (2i64) { total = raw open_pack(pack, times, true); },
+            (3i64) { total = raw emit_all(pack, times, false); },
+            (*)    { total = raw emit_all(pack, times, true); }
+        }
+    }
+    drop answer(total, 0i64, 0i64, 0i64, b[0i64...0i64]);
+    pass NIL;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len > 3i64) { drop run(raw number(raw arg(argv, 1i64)), raw number(raw arg(argv, 2i64)), raw arg(argv, 3i64)); }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

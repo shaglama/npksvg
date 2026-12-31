@@ -3,6 +3,7 @@ exact, so that only the edges that are nearly level are off, and by less than 1 
 
 import io
 
+import suite         # says where these are
 import numpy as np
 from PIL import Image
 import resvg_py

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The blueprint against itself and against the code: every file of the library is in the file tree and belongs to a work package, no file has two of
-them, each gate belongs to one, and nothing under src/ works with floating point, files or sockets."""
+them, each gate belongs to one, every port has what it offers, and nothing under src/ works with floating point, files or sockets."""
 
 from pathlib import Path
 import re
@@ -39,7 +39,11 @@ for wp, cells in rows("WP-SVG-", 30).items():
     gated |= gates
 gates = set(re.findall(r"^\d+\. \*\*`(AT-SVG-\d\d)`", TEXT, re.M))
 assert gates == gated and len(gates) == 26, sorted(gates ^ gated)
-rows("PORT-SVG-", 14)
+# What a port offers is there, under the name that the others know
+for port, cells in rows("PORT-SVG-", 14).items():
+    code = "".join((ROOT / path).read_text() for path in re.findall(r"`([^`]+)`", cells[1]))
+    gone = [name for name in re.findall(r"`([A-Za-z_]\w*)`", re.sub(r"\([^)]*\)", "", cells[2])) if not re.search(rf"^(pub )?(func|struct|enum|trait|fixed \w+):{name}\b", code, re.M)]
+    assert not gone, f"{port} doesn't have {gone}"
 
 # --- The file tree
 start = TEXT.index("```\nnpksvg/")

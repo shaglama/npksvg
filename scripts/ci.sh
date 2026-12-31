@@ -55,6 +55,16 @@ step "WP-03 to WP-05 packed files, encodings and XML, next to expat (AT-SVG-03 t
 step "WP-07 styles, references and what is drawn (AT-SVG-06, 08)" python3 -B tests/wp07_cascade.py
 step "WP-06, WP-08 to WP-10 paths, arcs, transforms, view boxes, lengths and colours (AT-SVG-07, 09 to 11)" python3 -B tests/wp10_paths.py
 step "WP-11 to WP-13 dashes and strokes, next to resvg (AT-SVG-12, 13)" python3 -B tests/wp13_strokes.py
+step "WP-14, WP-16, WP-28 gradients, clips, masks, patterns and markers (AT-SVG-15, 16, 24)" python3 -B tests/wp14_lowering.py
+step "WP-15 text and pictures (AT-SVG-17)" python3 -B tests/wp15_text.py
+step "WP-17, WP-23 packs and npksvgc (AT-SVG-20)" python3 -B tests/wp17_pack.py
+step "WP-19 bombs (AT-SVG-06, 17, 24)" python3 -B tests/wp19_bombs.py
+step "WP-16, WP-20 sizes, themes and strokes of a fixed width (AT-SVG-14, 18, 23)" python3 -B tests/wp20_zoom.py
+step "WP-21 fuzzing (AT-SVG-22)" python3 -B tests/wp21_fuzz.py
+step "WP-22 what is under a point (AT-SVG-21)" python3 -B tests/wp22_hits.py
+step "WP-26 the example of the README" python3 -B tests/wp26_readme.py
+step "WP-27 whole drawings next to resvg (AT-SVG-23)" python3 -B tests/wp27_corpus.py
+step "WP-29 how long it takes (AT-SVG-18, 25)" python3 -B tests/wp29_speed.py
 step "WP-30 fixed-point numbers (AT-SVG-26)" python3 -B tests/wp30_math.py
 
 echo "[ci] $ran of $count steps passed (part $part/$parts)$( (( has_nikos )) || echo ', without the proofs')"
