@@ -61,6 +61,12 @@ for i, (a, _, _) in enumerate(rows + [(k << 57, 0, 0) for k in range(-9, 10)]):
         k = a // (TURN // 4) % 4
         assert got[2 * i:2 * i + 2] == [[0, 1 << 30], [1 << 30, 0], [0, -(1 << 30)], [-(1 << 30), 0]][k]
 assert worst < 2**-29, worst
+fine = ask(10, rows)
+worst_fine = 0.0
+for i, (a, _, _) in enumerate(rows):
+    angle = 2 * math.pi * ((a % TURN) / TURN)
+    worst_fine = max(worst_fine, abs(fine[2 * i] / 2**60 - math.sin(angle)), abs(fine[2 * i + 1] / 2**60 - math.cos(angle)))
+assert worst_fine < 2**-38, worst_fine
 said = f"sines within 2^{math.log2(worst):.1f}"
 got = ask(5, rows)
 worst = 0.0
@@ -71,7 +77,7 @@ for angle, (y, x, _) in zip(got, rows):
 assert worst < 2**-31, worst
 assert [ask(5, [(y, x, 0)])[0] for y, x in ((0, 0), (0, 5), (7, 0), (0, -3), (-2, 0))] == [0, 0, TURN // 4, TURN // 2, -TURN // 4]
 said += f", angles within 2^{math.log2(worst):.1f}"
-assert ask(6, rows) == [rounded((abs(a) % (360 << 16) * (1 if a >= 0 else -1)) % (360 << 16) * TURN, 360 << 16) for a, _, _ in rows]
+assert ask(6, rows) == [rounded((abs(a) % (360 << 32) * (1 if a >= 0 else -1)) % (360 << 32) * TURN, 360 << 32) for a, _, _ in rows]
 got = ask(7, rows)
 assert all(abs(g - max(-TURN, min(TURN, a)) / TURN * 2 * math.pi * 2**30) < 1 for g, (a, _, _) in zip(got, rows))
 
@@ -124,7 +130,7 @@ lines = ["5.", ".5", "-.5", "+5", "1e-3", "2E+2", ".", "-", "+", "", "e5", ".e5"
          "0.00000762939453125", "0.00000762939453124", "999999999999999999", "0.999999999999999999", "123456789012345678e-17"]
 lines += [some_decimal() for _ in range(COUNT // 2)]
 slack = 0
-for bits in 16, 32, 0, 30:
+for bits in 16, 24, 32, 36, 40, 0:
     most = min(BIG << bits, MOST)
     data = array("q", program.batch([], [(100, bits, "\n".join(lines).encode() + b"\n")], both=True)[0][-1])
     for i, line in enumerate(lines):
@@ -151,5 +157,5 @@ for level in "O0", "O2":
     program.run(level=level)
 program.no_floats()
 program.prove("proof_products", "proof_roots", "proof_angles", "proof_decimals", domains="interval")
-print(f"WP-30 PASS: {len(rows) + len(near)} products and quotients, {len(rows) + len(squares)} roots, {len(lengths)} lengths and {4 * len(lines)} decimals are exact "
+print(f"WP-30 PASS: {len(rows) + len(near)} products and quotients, {len(rows) + len(squares)} roots, {len(lengths)} lengths and {6 * len(lines)} decimals are exact "
       f"({slack} of more than 18 digits end one unit away), {said}")

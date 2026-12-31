@@ -1,0 +1,184 @@
+mod:wp10_paths;
+
+use "../src/contracts/compiled_ir.npk".*;
+use "../src/contracts/svg_types.npk".*;
+use "../src/geom/affine.npk".*;
+use "../src/geom/fixed_math.npk".*;
+use "../src/geom/path_arc_parser.npk".*;
+use "../src/geom/viewbox_affine.npk".*;
+use "../src/style/css_color_vars.npk".*;
+use "./batch.npk".*;
+use "./veil.npk".*;
+use "./words.npk".*;
+
+func:put_cmds = NIL(Out->:o, List<PathCmd>->:p) never fails {
+    int64:i = 0i64;
+    while (i < p.count) decreases (p.count - i) {
+        PathCmd:c = (<-p)[i];
+        drop put64(o, c.verb =>! int64);
+        drop put64(o, c.x1); drop put64(o, c.y1); drop put64(o, c.x2); drop put64(o, c.y2); drop put64(o, c.x); drop put64(o, c.y);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:put_map = NIL(Out->:o, Affine:m) never fails {
+    drop put64(o, m.a); drop put64(o, m.b); drop put64(o, m.c); drop put64(o, m.d); drop put64(o, m.e); drop put64(o, m.f);
+    pass NIL;
+};
+
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    Out:o = raw out_make();
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        o.n = 0i64;
+        int64:how = 0i64;
+        List<PathCmd>:p = raw list_init::<PathCmd>(16i64);
+        pick (c.n[0i64]) {
+            (0i64) { how = (raw parse_svg_path_d(b, c.from, c.to, @p, is (c.n[1i64] > 0i64) : c.n[1i64] : 1000000i64)) =>! int64; },
+            (1i64, 2i64) { how = (raw points_to_path_cmds(b, c.from, c.to, c.n[0i64] == 2i64, @p, 1000i64)) =>! int64; },
+            (3i64) {
+                int64:f = c.from;
+                drop rect_to_path_cmds(raw get64(b, f), raw get64(b, f + 8i64), raw get64(b, f + 16i64), raw get64(b, f + 24i64), raw get64(b, f + 32i64), raw get64(b, f + 40i64), @p);
+            },
+            (4i64) { drop ellipse_to_path_cmds(raw get64(b, c.from), raw get64(b, c.from + 8i64), raw get64(b, c.from + 16i64), raw get64(b, c.from + 24i64), @p); },
+            (5i64) {
+                // An arc: x0, y0, rx, ry, turn, flags, x, y, tolerance
+                int64:f = c.from;
+                PathCmd:a = PathCmd{ verb: PathVerb.Arc, x1: raw get64(b, f + 16i64), y1: raw get64(b, f + 24i64), x2: raw get64(b, f + 32i64), y2: raw get64(b, f + 40i64),
+                                     x: raw get64(b, f + 48i64), y: raw get64(b, f + 56i64) };
+                EllipseArc:e = raw arc_of(raw get64(b, f), raw get64(b, f + 8i64), a, raw get64(b, f + 64i64));
+                int64:i = 0i64;
+                while (i < e.pieces) decreases (e.pieces - i) { drop list_push(@p, raw arc_piece(e, i, a.x, a.y)); i = i + 1i64; }
+            },
+            (6i64, 7i64) {
+                TransformResult:t = raw parse_transform_list(b, c.from, c.to, c.n[0i64] == 7i64);
+                how = is (t.ok) : 1i64 : 0i64;
+                drop put_map(@o, t.map);
+            },
+            (8i64) {
+                ViewBox:v = raw parse_view_box(b, c.from, c.to);
+                how = is (v.ok) : 1i64 : 0i64;
+                drop put64(@o, v.x); drop put64(@o, v.y); drop put64(@o, v.w); drop put64(@o, v.h);
+            },
+            (9i64) { how = raw aspect_word(raw parse_aspect(b, c.from, c.to)); },
+            (10i64) {
+                int64:f = c.from;
+                drop put_map(@o, raw view_box_map(ViewBox{ ok: true, x: raw get64(b, f), y: raw get64(b, f + 8i64), w: raw get64(b, f + 16i64), h: raw get64(b, f + 24i64) },
+                                                  raw aspect_of(c.n[1i64]), raw get64(b, f + 32i64), raw get64(b, f + 40i64)));
+            },
+            (11i64) {
+                Length:l = raw parse_svg_length(b, c.from, c.to);
+                how = is (l.ok) : 1i64 : 0i64;
+                drop put64(@o, raw length_in(l, c.n[1i64], c.n[2i64]));
+            },
+            (12i64) {
+                Part:q = raw parse_part(b, c.from, c.to);
+                how = is (q.ok) : 1i64 : 0i64;
+                drop put64(@o, q.v);
+            },
+            (*) {
+                // Colours, one in each line. All slots and names follow
+                PaintSlots:s = raw paint_slots();
+                int64:line = c.from;
+                int64:lines = 0i64;
+                while (line < c.to) decreases (c.to - line) {
+                    int64:stop = line;
+                    while ((stop < c.to) && (b[stop] != 10u8)) decreases (c.to - stop) { stop = stop + 1i64; }
+                    drop put64(@o, raw parse_svg_color_or_slot(b, line, stop, @s, c.n[1i64]));
+                    line = stop + 1i64;
+                    lines = lines + 1i64;
+                }
+                how = is (s.full) : 1i64 : 0i64;
+                int64:i = 0i64;
+                while (i < s.slots.count) decreases (s.slots.count - i) {
+                    SvgPaintSlot:q = s.slots[i];
+                    drop put64(@o, q.kind =>! int64); drop put64(@o, q.color => int64); drop put64(@o, q.name); drop put64(@o, q.fallback);
+                    i = i + 1i64;
+                }
+                i = 0i64;
+                while (i < s.names.count) decreases (s.names.count - i) {
+                    drop put64(@o, s.names[i].from - c.from); drop put64(@o, s.names[i].to - c.from);
+                    i = i + 1i64;
+                }
+                drop answer(how, lines, s.slots.count, s.names.count, o.bytes[0i64...o.n]);
+                how = -1i64;
+            }
+        }
+        if (how >= 0i64) {
+            drop put_cmds(@o, @p);
+            drop answer(how, p.count, 0i64, 0i64, o.bytes[0i64...o.n]);
+        }
+        at = c.to;
+    }
+    pass NIL;
+};
+
+func:some_text = buffer(int64:n) never fails {
+    buffer:t = buffer_new(n);
+    drop veil_bytes(t[0i64...n]);
+    pass t;
+};
+
+pub func:proof_transforms = int32() never fails {
+    buffer:t = raw some_text(24i64);
+    discard(raw parse_transform_list(t[0i64...24i64], raw veil_int(1i64, -2i64, 30i64), raw veil_int(20i64, -2i64, 30i64), raw veil_any(1i64) == 5i64));
+    pass 0i32;
+};
+
+pub func:proof_boxes = int32() never fails {
+    buffer:t = raw some_text(24i64);
+    int64:from = raw veil_int(1i64, -2i64, 30i64);
+    int64:to = raw veil_int(20i64, -2i64, 30i64);
+    ViewBox:v = raw parse_view_box(t[0i64...24i64], from, to);
+    Aspect:a = raw parse_aspect(t[0i64...24i64], from, to);
+    discard(raw view_box_map(ViewBox{ ok: true, x: raw veil_any(v.x), y: raw veil_any(v.y), w: raw veil_any(v.w), h: raw veil_any(v.h) }, a, raw veil_any(9i64), raw veil_any(9i64)));
+    pass 0i32;
+};
+
+pub func:proof_arcs = int32() never fails {
+    PathCmd:c = PathCmd{ verb: PathVerb.Arc, x1: raw veil_any(1i64), y1: raw veil_any(2i64), x2: raw veil_any(3i64), y2: raw veil_any(4i64), x: raw veil_any(5i64), y: raw veil_any(6i64) };
+    EllipseArc:e = raw arc_of(raw veil_any(7i64), raw veil_any(8i64), c, raw veil_any(9i64));
+    e.pieces = raw veil_any(1i64);
+    discard(raw arc_piece(e, raw veil_any(0i64), 0i64, 0i64));
+    pass 0i32;
+};
+
+pub func:proof_colours = int32() never fails {
+    buffer:t = raw some_text(24i64);
+    int64:from = raw veil_int(1i64, 0i64, 24i64);
+    int64:to = raw veil_int(20i64, 0i64, 24i64);
+    discard(raw parse_plain_colour(t[0i64...24i64], from, to));
+    discard(raw parse_svg_length(t[0i64...24i64], from, to));
+    discard(raw parse_part(t[0i64...24i64], from, to));
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len > 1i64) { drop run(raw arg(argv, 1i64)); exit 0i32; }
+    exit (raw proof_transforms()) + (raw proof_boxes()) + (raw proof_arcs()) + (raw proof_colours());
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

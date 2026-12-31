@@ -4,6 +4,7 @@ Python module. `python3 tests/suite.py --references` puts it in ~/.cache/npksvg.
 from concurrent.futures import ThreadPoolExecutor
 import atexit
 import hashlib
+import multiprocessing
 import os
 from pathlib import Path
 import re
@@ -39,6 +40,18 @@ def sources_hash() -> str:
             total.update(f"{path}\n".encode() + path.read_bytes())
     total.update((ROOT / "nitpick.toml").read_bytes() + str(shutil.which("npkc")).encode())
     return total.hexdigest()[:20]
+
+
+def spread(work, items: list, jobs: int = 6) -> list:
+    """[work(i) for i in items], in several processes that begin as copies of this one"""
+    global job
+    job = work
+    with multiprocessing.get_context("fork").Pool(jobs) as pool:
+        return pool.map(run_job, items, chunksize=max(1, len(items) // (jobs * 8)))
+
+
+def run_job(item):
+    return job(item)
 
 
 class Program:

@@ -1,0 +1,409 @@
+mod:path_arc_parser;
+
+// Outlines as elements write them: the data of a path, and the basic shapes. Coordinates have LOCAL_BITS. Arcs stay arcs until it is known how exact they have to
+// be, and then become cubic curves.
+use "../contracts/svg_types.npk".*;
+use "./fixed_math.npk".*;
+
+#[derive(Copy)]
+pub enum:PathVerb = {
+    Move;
+    Line;
+    Quad;       // (x1, y1) is the handle
+    Cubic;      // (x1, y1) and (x2, y2) are the handles
+    Arc;        // x1 and y1 are the radii, x2 is how far the ellipse is turned, as a part of a turn, and y2 is ARC_LARGE and ARC_SWEEP
+    Close;      // (x, y) is where the shape began
+};
+
+#[derive(Copy)]
+pub struct:PathCmd = { PathVerb:verb; int64:x1; int64:y1; int64:x2; int64:y2; int64:x; int64:y; };     // which ends at (x, y)
+
+pub fixed int64:ARC_LARGE = 1i64;
+pub fixed int64:ARC_SWEEP = 2i64;
+
+pub func:move_to = PathCmd(int64:x, int64:y) pure never fails { pass PathCmd{ verb: PathVerb.Move, x1: x, y1: y, x2: x, y2: y, x: x, y: y }; };
+pub func:line_to = PathCmd(int64:x, int64:y) pure never fails { pass PathCmd{ verb: PathVerb.Line, x1: x, y1: y, x2: x, y2: y, x: x, y: y }; };
+pub func:close_at = PathCmd(int64:x, int64:y) pure never fails { pass PathCmd{ verb: PathVerb.Close, x1: x, y1: y, x2: x, y2: y, x: x, y: y }; };
+pub func:arc_to = PathCmd(int64:rx, int64:ry, int64:x, int64:y) pure never fails {
+    pass PathCmd{ verb: PathVerb.Arc, x1: rx, y1: ry, x2: 0i64, y2: ARC_SWEEP, x: x, y: y };
+};
+
+// Where a parser is, and whether it still understands what it reads.
+#[derive(Copy)]
+struct:Cursor = { int64:at; bool:ok; };
+
+func:is_space = bool(uint8:c) pure never fails { pass ((c == 32u8) || (c == 10u8) || (c == 9u8) || (c == 13u8) || (c == 12u8)); };
+
+func:past_space = int64(fixed uint8[]:b, int64:from, int64:to) never fails {
+    int64:i = from;
+    while (i < to) decreases (to - i) {
+        if (!(raw is_space(b[i]))) { break; }
+        i = i + 1i64;
+    }
+    pass i;
+};
+
+// White space with at most one comma in it
+func:past_comma = int64(fixed uint8[]:b, int64:from, int64:to) never fails {
+    int64:i = raw past_space(b, from, to);
+    if (i < to) { if (b[i] == 44u8) { i = raw past_space(b, i + 1i64, to); } }
+    pass i;
+};
+
+// The next number, behind white space and a comma unless it is the first of a command. A coordinate that is too large is an error.
+func:coordinate = int64(fixed uint8[]:b, Cursor->:r, int64:to, bool:first) never fails {
+    if (!r.ok) { pass 0i64; }
+    int64:at = is (first) : raw past_space(b, r.at, to) : raw past_comma(b, r.at, to);
+    Decimal:d = raw parse_decimal_fixed(b, at, to, LOCAL_BITS);
+    r.ok = (d.ok && (!d.big));
+    r.at = is (d.ok) : d.next : at;
+    pass (is (r.ok) : d.value : 0i64);
+};
+
+// A single 0 or 1. 0 and 1 for these, and nothing has to be behind them.
+func:flag = int64(fixed uint8[]:b, Cursor->:r, int64:to) never fails {
+    if (!r.ok) { pass 0i64; }
+    r.at = raw past_comma(b, r.at, to);
+    if (r.at < to) {
+        uint8:c = b[r.at];
+        if ((c == 48u8) || (c == 49u8)) {
+            r.at = r.at + 1i64;
+            pass (c - 48u8) => int64;
+        }
+    }
+    r.ok = false;
+    pass 0i64;
+};
+
+func:begins_number = bool(uint8:c) pure never fails { pass (((c >= 48u8) && (c <= 57u8)) || (c == 45u8) || (c == 43u8) || (c == 46u8)); };
+
+#[derive(Copy)]
+pub enum:PathEnd = { Whole; Error; TooLong; };      // all of it was read; up to an error; there were more commands than are allowed
+
+// Reads the data b[from...to] of a path and puts its commands behind those in `out`, which holds no more than `most`. What comes before an error counts.
+pub func:parse_svg_path_d = PathEnd(fixed uint8[]:b, int64:from, int64:to, List<PathCmd>->:out, int64:most) never fails {
+    if ((from < 0i64) || (to > b.len)) { pass PathEnd.Error; }
+    Cursor:r = Cursor{ at: raw past_space(b, from, to), ok: true };
+    uint8:command = 0u8;        // the last one's small letter
+    bool:relative = false;
+    bool:again = false;         // the same command with new numbers
+    int64:x = 0i64;             // where the last command ended
+    int64:y = 0i64;
+    int64:start_x = 0i64;
+    int64:start_y = 0i64;
+    int64:hx = 0i64;            // the last handle, for the curves that continue it
+    int64:hy = 0i64;
+    uint8:before = 0u8;         // the command that it belongs to
+    bool:closed = false;
+    while (r.at < to) decreases (to - r.at) {
+        int64:begin = r.at;
+        uint8:c = b[r.at];
+        bool:number = raw begins_number(c);
+        if (again && number) {
+            if (command == 109u8) { command = 108u8; }                      // more pairs behind m are lines
+        } else {
+            again = false;
+            relative = (c >= 97u8);
+            command = is (relative) : c : c + 32u8;
+            if ((c < 65u8) || (c > 122u8) || ((c > 90u8) && (c < 97u8))) { pass PathEnd.Error; }
+            if ((before == 0u8) && (command != 109u8)) { pass PathEnd.Error; }  // the first has to be m
+            r.at = r.at + 1i64;
+        }
+        if (out.count + 2i64 > most) { pass PathEnd.TooLong; }
+        if (command == 122u8) {
+            drop list_push(out, raw close_at(start_x, start_y));
+            x = start_x;
+            y = start_y;
+            closed = true;
+            before = 122u8;
+            r.at = raw past_space(b, r.at, to);
+        } else {
+            int64:ox = is (relative) : x : 0i64;
+            int64:oy = is (relative) : y : 0i64;
+            PathCmd:n = raw line_to(0i64, 0i64);
+            bool:first = (!again);
+            pick (command) {
+                (109u8, 108u8) {
+                    n.x = ox + (raw coordinate(b, @r, to, first));
+                    n.y = oy + (raw coordinate(b, @r, to, false));
+                    if (command == 109u8) { n.verb = PathVerb.Move; }
+                },
+                (104u8) {
+                    n.x = ox + (raw coordinate(b, @r, to, first));
+                    n.y = y;
+                },
+                (118u8) {
+                    n.x = x;
+                    n.y = oy + (raw coordinate(b, @r, to, first));
+                },
+                (99u8, 115u8) {
+                    n.verb = PathVerb.Cubic;
+                    if (command == 99u8) {
+                        n.x1 = ox + (raw coordinate(b, @r, to, first));
+                        n.y1 = oy + (raw coordinate(b, @r, to, false));
+                        first = false;
+                    } else {
+                        bool:goes_on = ((before == 99u8) || (before == 115u8));
+                        n.x1 = is (goes_on) : (2i64 * x) - hx : x;
+                        n.y1 = is (goes_on) : (2i64 * y) - hy : y;
+                    }
+                    n.x2 = ox + (raw coordinate(b, @r, to, first));
+                    n.y2 = oy + (raw coordinate(b, @r, to, false));
+                    n.x = ox + (raw coordinate(b, @r, to, false));
+                    n.y = oy + (raw coordinate(b, @r, to, false));
+                    hx = n.x2;
+                    hy = n.y2;
+                },
+                (113u8, 116u8) {
+                    n.verb = PathVerb.Quad;
+                    if (command == 113u8) {
+                        n.x1 = ox + (raw coordinate(b, @r, to, first));
+                        n.y1 = oy + (raw coordinate(b, @r, to, false));
+                        first = false;
+                    } else {
+                        bool:goes_on = ((before == 113u8) || (before == 116u8));
+                        n.x1 = is (goes_on) : (2i64 * x) - hx : x;
+                        n.y1 = is (goes_on) : (2i64 * y) - hy : y;
+                    }
+                    n.x = ox + (raw coordinate(b, @r, to, first));
+                    n.y = oy + (raw coordinate(b, @r, to, false));
+                    hx = n.x1;
+                    hy = n.y1;
+                },
+                (97u8) {
+                    n.verb = PathVerb.Arc;
+                    n.x1 = raw abs64(raw coordinate(b, @r, to, first));
+                    n.y1 = raw abs64(raw coordinate(b, @r, to, false));
+                    if (r.ok) {
+                        int64:at = raw past_comma(b, r.at, to);
+                        Decimal:turn = raw parse_decimal_fixed(b, at, to, 32i64);
+                        r.ok = (turn.ok && (!turn.big));
+                        r.at = turn.next;
+                        n.x2 = raw turns_of_degrees(turn.value);
+                    }
+                    int64:large = raw flag(b, @r, to);
+                    int64:sweep = raw flag(b, @r, to);
+                    n.y2 = (large * ARC_LARGE) + (sweep * ARC_SWEEP);
+                    n.x = ox + (raw coordinate(b, @r, to, false));
+                    n.y = oy + (raw coordinate(b, @r, to, false));
+                },
+                (*) { pass PathEnd.Error; }
+            }
+            if (!r.ok) { pass PathEnd.Error; }
+            // Relative ones may add up to more than there is room for
+            if ((!(raw in_reach(n.x, n.y))) || (!(raw in_reach(n.x1, n.y1))) || ((n.verb == PathVerb.Cubic) && (!(raw in_reach(n.x2, n.y2))))) { pass PathEnd.Error; }
+            if (closed && (command != 109u8)) { drop list_push(out, raw move_to(x, y)); }
+            closed = false;
+            if (command == 109u8) {
+                start_x = n.x;
+                start_y = n.y;
+            }
+            drop list_push(out, n);
+            x = n.x;
+            y = n.y;
+            before = command;
+            // A comma has to have something behind it
+            int64:next = raw past_comma(b, r.at, to);
+            int64:plain = raw past_space(b, r.at, to);
+            if (next > plain) {
+                if (next >= to) { pass PathEnd.Error; }
+                if (!(raw begins_number(b[next]))) { pass PathEnd.Error; }
+            }
+            again = true;
+            r.at = next;
+        }
+        if (r.at <= begin) { pass PathEnd.Error; }
+    }
+    pass PathEnd.Whole;
+};
+
+func:in_reach = bool(int64:x, int64:y) pure never fails { pass (((raw abs64(x)) < LOCAL_MOST) && ((raw abs64(y)) < LOCAL_MOST)); };
+
+// The pairs of numbers b[from...to] of a polyline, or of a polygon when `closed` is true. The last number of an odd number of them is left out.
+pub func:points_to_path_cmds = PathEnd(fixed uint8[]:b, int64:from, int64:to, bool:closed, List<PathCmd>->:out, int64:most) never fails {
+    if ((from < 0i64) || (to > b.len)) { pass PathEnd.Error; }
+    Cursor:r = Cursor{ at: raw past_space(b, from, to), ok: true };
+    int64:first = out.count;
+    PathEnd:how = PathEnd.Whole;
+    while (r.at < to) decreases (to - r.at) {
+        int64:begin = r.at;
+        if (out.count + 2i64 > most) { pass PathEnd.TooLong; }
+        int64:x = raw coordinate(b, @r, to, out.count == first);
+        int64:y = raw coordinate(b, @r, to, false);
+        if (!r.ok) {
+            how = PathEnd.Error;
+            break;
+        }
+        drop list_push(out, is (out.count == first) : raw move_to(x, y) : raw line_to(x, y));
+        r.at = raw past_space(b, r.at, to);
+        if (r.at <= begin) { break; }
+    }
+    if (closed && (out.count > first)) { drop list_push(out, raw close_at((<-out)[first].x, (<-out)[first].y)); }
+    pass how;
+};
+
+pub func:rect_to_path_cmds = NIL(int64:x, int64:y, int64:w, int64:h, int64:rx, int64:ry, List<PathCmd>->:out) never fails {
+    if ((w <= 0i64) || (h <= 0i64) || (!(raw in_reach(x, y))) || (!(raw in_reach(w, h)))) { pass NIL; }
+    int64:right = x + w;
+    int64:bottom = y + h;
+    int64:a = raw clamp64(rx, 0i64, w >> 1i64);
+    int64:b = raw clamp64(ry, 0i64, h >> 1i64);
+    if ((a == 0i64) || (b == 0i64)) {
+        drop list_push(out, raw move_to(x, y));
+        drop list_push(out, raw line_to(right, y));
+        drop list_push(out, raw line_to(right, bottom));
+        drop list_push(out, raw line_to(x, bottom));
+        drop list_push(out, raw close_at(x, y));
+        pass NIL;
+    }
+    drop list_push(out, raw move_to(x + a, y));
+    if (right - a > x + a) { drop list_push(out, raw line_to(right - a, y)); }
+    drop list_push(out, raw arc_to(a, b, right, y + b));
+    if (bottom - b > y + b) { drop list_push(out, raw line_to(right, bottom - b)); }
+    drop list_push(out, raw arc_to(a, b, right - a, bottom));
+    if (right - a > x + a) { drop list_push(out, raw line_to(x + a, bottom)); }
+    drop list_push(out, raw arc_to(a, b, x, bottom - b));
+    if (bottom - b > y + b) { drop list_push(out, raw line_to(x, y + b)); }
+    drop list_push(out, raw arc_to(a, b, x + a, y));
+    drop list_push(out, raw close_at(x + a, y));
+    pass NIL;
+};
+
+pub func:ellipse_to_path_cmds = NIL(int64:cx, int64:cy, int64:rx, int64:ry, List<PathCmd>->:out) never fails {
+    if ((rx <= 0i64) || (ry <= 0i64) || (!(raw in_reach(cx, cy))) || (!(raw in_reach(rx, ry)))) { pass NIL; }
+    drop list_push(out, raw move_to(cx + rx, cy));
+    drop list_push(out, raw arc_to(rx, ry, cx, cy + ry));
+    drop list_push(out, raw arc_to(rx, ry, cx - rx, cy));
+    drop list_push(out, raw arc_to(rx, ry, cx, cy - ry));
+    drop list_push(out, raw arc_to(rx, ry, cx + rx, cy));
+    drop list_push(out, raw close_at(cx + rx, cy));
+    pass NIL;
+};
+
+// --- Arcs
+
+// A part of an ellipse: the point at the angle t is (cx + ax cos t + bx sin t, cy + ay cos t + by sin t).
+#[derive(Copy)]
+pub struct:EllipseArc = {
+    bool:ok;                    // false for a straight line
+    int64:cx; int64:cy;
+    int64:ax; int64:ay;
+    int64:bx; int64:by;
+    int64:from;                 // angles, as parts of a turn: it goes from here
+    int64:sweep;                // so far
+    int64:pieces;               // cubic curves it needs
+};
+
+func:mul60 = int64(int64:a, int64:b) pure never fails { pass (raw mul_shift_round(a, b, 60i64)); };
+
+// The arc from (x0, y0) that `c` describes (SVG 2, B.2.4), in pieces that are no farther from it than `tolerance`, a length.
+pub func:arc_of = EllipseArc(int64:x0, int64:y0, PathCmd:c, int64:tolerance) pure never fails {
+    EllipseArc:line = EllipseArc{ ok: false, cx: 0i64, cy: 0i64, ax: 0i64, ay: 0i64, bx: 0i64, by: 0i64, from: 0i64, sweep: 0i64, pieces: 1i64 };
+    int64:rx = c.x1;
+    int64:ry = c.y1;
+    if ((rx <= 0i64) || (ry <= 0i64) || ((x0 == c.x) && (y0 == c.y))) { pass line; }
+    SinCos:turn = raw cordic_sin_cos_q60(c.x2);
+    // The way back to the beginning, as the ellipse lies. Short ones get more fractional bits, because the angles depend on their direction
+    int64:dx = x0 - c.x;
+    int64:dy = y0 - c.y;
+    int64:more = raw clamp64(60i64 - (raw bit_length(raw max64(raw abs64(dx), raw abs64(dy)))), 0i64, 40i64);
+    int64:px = (raw mul_shift_round(dx, turn.cos, 60i64 - more)) + (raw mul_shift_round(dy, turn.sin, 60i64 - more));
+    int64:py = (raw mul_shift_round(dy, turn.cos, 60i64 - more)) - (raw mul_shift_round(dx, turn.sin, 60i64 - more));
+    // Half of it as parts of the radii, with so many fractional bits that the larger part has about 60 bits
+    int64:e = (raw max64((raw bit_length(raw abs64(px))) - (raw bit_length(rx)), (raw bit_length(raw abs64(py))) - (raw bit_length(ry)))) - more;
+    int64:bits = raw clamp64(59i64 - e, 1i64, more + 63i64);
+    int64:u = raw scaled(px, bits - more, rx);          // twice what they are
+    int64:v = raw scaled(py, bits - more, ry);
+    int64:d = raw length_floor(u, v);
+    if (d <= 0i64) { pass line; }
+    int64:uu = raw mul_div_round(u, Q60, d);
+    int64:vv = raw mul_div_round(v, Q60, d);
+    // The middle of the two ends, and from there the centre: 0 if the radii are too small, which then grow
+    int64:side = 0i64;
+    int64:near = Q60;                           // half of the chord, as a part of the radius
+    if (raw shorter(d, bits)) {
+        near = raw shift_to_60(d, bits + 1i64);
+        side = raw isqrt_floor_128(((Q60 => int128) * (Q60 => int128)) - ((near => int128) * (near => int128)));
+        if (((c.y2 & ARC_LARGE) != 0i64) == ((c.y2 & ARC_SWEEP) != 0i64)) { side = 0i64 - side; }
+    } else {
+        rx = raw grown(rx, d, bits + 1i64);
+        ry = raw grown(ry, d, bits + 1i64);
+    }
+    EllipseArc:a = line;
+    a.ok = true;
+    a.ax = raw mul60(rx, turn.cos);
+    a.ay = raw mul60(rx, turn.sin);
+    a.bx = 0i64 - (raw mul60(ry, turn.sin));
+    a.by = raw mul60(ry, turn.cos);
+    int64:cu = raw mul60(side, vv);
+    int64:cv = 0i64 - (raw mul60(side, uu));
+    a.cx = ((x0 + c.x) >> 1i64) + (raw mul60(a.ax, cu)) + (raw mul60(a.bx, cv));
+    a.cy = ((y0 + c.y) >> 1i64) + (raw mul60(a.ay, cu)) + (raw mul60(a.by, cv));
+    int64:pu = raw mul60(near, uu);
+    int64:pv = raw mul60(near, vv);
+    bool:forward = ((c.y2 & ARC_SWEEP) != 0i64);
+    a.from = raw cordic_atan2(pv - cv, pu - cu);
+    int64:size = HALF_TURN;
+    if (near != Q60) {
+        int64:turned = (raw cordic_atan2(0i64 - pv - cv, 0i64 - pu - cu)) - a.from;
+        size = (is (forward) : turned : 0i64 - turned) & (TURN - 1i64);
+        // Nothing and a whole turn are neighbours. The flag says which one it is
+        bool:large = ((c.y2 & ARC_LARGE) != 0i64);
+        if ((!large) && (size > HALF_TURN + EIGHTH_TURN)) { size = 0i64; }
+        if (large && (size < HALF_TURN - EIGHTH_TURN)) { size = TURN; }
+    }
+    a.sweep = is (forward) : size : 0i64 - size;
+    // A piece of an eighth of a turn is off by 4.3 millionths of the radius, and half of it by a 64th of that
+    a.pieces = raw max64((size + EIGHTH_TURN - 1i64) >> 57i64, 1i64);
+    int64:off = raw mul_div_round(raw max64(rx, ry), 43i64, 10000000i64);
+    int64:times = 0i64;
+    while ((off > tolerance) && (times < 8i64)) decreases (8i64 - times) {
+        off = off >> 6i64;
+        a.pieces = a.pieces * 2i64;
+        times = times + 1i64;
+    }
+    pass a;
+};
+
+// p * 2^bits / r, for bits from -40 to 63
+func:scaled = int64(int64:p, int64:bits, int64:r) pure never fails {
+    if (r <= 0i64) { pass 0i64; }
+    int128:n = is (bits >= 0i64) : (p => int128) << ((raw min64(bits, 63i64)) => int128) : (p => int128) >> ((raw min64(0i64 - bits, 63i64)) => int128);
+    int128:m = r => int128;
+    pass (raw narrowed(is (n < 0i128) : 0i128 - (((m >> 1i128) - n) / m) : (n + (m >> 1i128)) / m));
+};
+
+// Whether d with so many fractional bits is less than 2: whether half of it is less than 1.
+func:shorter = bool(int64:d, int64:bits) pure never fails { pass (is (bits >= 62i64) : true : (d >> bits) < 2i64); };
+
+func:shift_to_60 = int64(int64:d, int64:bits) pure never fails {
+    pass (is (bits >= 60i64) : d >> (raw min64(bits - 60i64, 63i64)) : raw narrowed((d => int128) << ((60i64 - bits) => int128)));
+};
+
+func:grown = int64(int64:r, int64:d, int64:bits) pure never fails {
+    pass (raw clamp64(raw mul_shift_round(r, d, raw min64(bits, 62i64)), 1i64, LOCAL_MOST * 4i64));
+};
+
+// The point at an angle, and the way that the curve goes there.
+#[derive(Copy)]
+struct:ArcPoint = { int64:x; int64:y; int64:dx; int64:dy; };
+
+func:arc_point = ArcPoint(EllipseArc:a, int64:angle) pure never fails {
+    SinCos:t = raw cordic_sin_cos_q60(angle);
+    pass ArcPoint{ x: a.cx + (raw mul60(a.ax, t.cos)) + (raw mul60(a.bx, t.sin)), y: a.cy + (raw mul60(a.ay, t.cos)) + (raw mul60(a.by, t.sin)),
+                   dx: (raw mul60(a.bx, t.cos)) - (raw mul60(a.ax, t.sin)), dy: (raw mul60(a.by, t.cos)) - (raw mul60(a.ay, t.sin)) };
+};
+
+// Piece `i` of an arc whose command ends at (x, y). It begins where the one before it ends.
+pub func:arc_piece = PathCmd(EllipseArc:a, int64:i, int64:x, int64:y) pure never fails {
+    if ((a.pieces <= 0i64) || (!a.ok)) { pass (raw line_to(x, y)); }
+    int64:step = a.sweep / a.pieces;
+    ArcPoint:p = raw arc_point(a, a.from + (step * i));
+    bool:last = (i + 1i64 >= a.pieces);
+    ArcPoint:q = raw arc_point(a, is (last) : a.from + a.sweep : a.from + (step * (i + 1i64)));
+    // 4/3 tan(step / 4)
+    SinCos:h = raw cordic_sin_cos_q60(step / 4i64);
+    int64:k = raw mul_div_round(h.sin, 1537228672809129301i64, h.cos);
+    pass PathCmd{ verb: PathVerb.Cubic, x1: p.x + (raw mul60(p.dx, k)), y1: p.y + (raw mul60(p.dy, k)), x2: q.x - (raw mul60(q.dx, k)), y2: q.y - (raw mul60(q.dy, k)),
+                  x: is (last) : x : q.x, y: is (last) : y : q.y };
+};

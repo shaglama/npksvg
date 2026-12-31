@@ -26,6 +26,11 @@ func:numbers = NIL(Out->:o, int64:what, fixed uint8[]:b, int64:from, int64:to) n
             (6i64) { drop put64(o, raw turns_of_degrees(x)); },
             (7i64) { drop put64(o, raw radians_q30(x)); },
             (8i64) { drop put64(o, raw bit_length(x)); },
+            (10i64) {
+                SinCos:r = raw cordic_sin_cos_q60(x);
+                drop put64(o, r.sin);
+                drop put64(o, r.cos);
+            },
             (*)    { drop put64(o, raw abs64(x)); drop put64(o, raw min64(x, y)); drop put64(o, raw max64(x, y)); }
         }
         at = at + 24i64;

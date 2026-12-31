@@ -1,0 +1,265 @@
+mod:viewbox_affine;
+
+// The attributes that place things: transform, viewBox and preserveAspectRatio.
+use "../contracts/compiled_ir.npk".{Aspect, Fit, ASPECT_DEFAULT};
+use "../contracts/svg_types.npk".*;
+use "./affine.npk".*;
+use "./fixed_math.npk".*;
+
+func:is_space = bool(uint8:c) pure never fails { pass ((c == 32u8) || (c == 10u8) || (c == 9u8) || (c == 13u8) || (c == 12u8)); };
+
+func:past_space = int64(fixed uint8[]:b, int64:from, int64:to) never fails {
+    int64:i = from;
+    while (i < to) decreases (to - i) {
+        if (!(raw is_space(b[i]))) { break; }
+        i = i + 1i64;
+    }
+    pass i;
+};
+
+func:past_comma = int64(fixed uint8[]:b, int64:from, int64:to) never fails {
+    int64:i = raw past_space(b, from, to);
+    if (i < to) { if (b[i] == 44u8) { i = raw past_space(b, i + 1i64, to); } }
+    pass i;
+};
+
+func:small = uint8(uint8:c) pure never fails { pass (is ((c >= 65u8) && (c <= 90u8)) : c + 32u8 : c); };
+
+// Whether b[at...to] begins with `word`, which has small letters only.
+func:starts = bool(fixed uint8[]:b, int64:at, int64:to, string:word, bool:fold) never fails {
+    fixed uint8[]:w = string_bytes(word);
+    if (w.len > to - at) { pass false; }
+    int64:i = 0i64;
+    while (i < w.len) decreases (w.len - i) {
+        uint8:c = b[at + i];
+        if ((is (fold) : raw small(c) : c) != w[i]) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+// --- transform
+
+#[derive(Copy)]
+pub struct:TransformResult = { bool:ok; Affine:map; };
+
+pub fixed Affine:NOT_DRAWABLE = Affine{ a: 0i64, b: 0i64, c: 0i64, d: 0i64, e: 0i64, f: 0i64 };
+
+#[derive(Copy)]
+struct:Args = { int64[6]:v; int64:n; int64:at; bool:ok; };
+
+fixed int64:ANGLE_BITS = 32i64;
+
+// Up to six numbers up to the closing bracket. The first `wide` are factors with 36 fractional bits, the others lengths. Angles, in degrees, have 32.
+// `css` allows the units of a style sheet.
+func:arguments = Args(fixed uint8[]:b, int64:from, int64:to, int64:wide, bool:angle, bool:css) never fails {
+    Args:a = Args{ v: [0i64, 0i64, 0i64, 0i64, 0i64, 0i64], n: 0i64, at: from, ok: false };
+    int64:i = raw past_space(b, from, to);
+    while ((i < to) && (a.n < 6i64)) decreases (to - i) {
+        bool:turning = (angle && (a.n == 0i64));
+        Decimal:d = raw parse_decimal_fixed(b, i, to, is (turning) : ANGLE_BITS : (is (a.n < wide) : AFFINE_BITS : LOCAL_BITS));
+        if ((!d.ok) || (d.big)) { pass a; }
+        int64:v = d.value;
+        i = d.next;
+        if (css) {
+            if (raw starts(b, i, to, "deg", true)) { i = i + 3i64; }
+            else if (raw starts(b, i, to, "px", true)) { i = i + 2i64; }
+            else if (turning && (raw starts(b, i, to, "turn", true))) { v = raw mul_div_round(v, 360i64, 1i64); i = i + 4i64; }
+            else if (turning && (raw starts(b, i, to, "grad", true))) { v = raw mul_div_round(v, 9i64, 10i64); i = i + 4i64; }
+            else if (turning && (raw starts(b, i, to, "rad", true))) { v = raw mul_div_round(v, 246083499208i64, Q32); i = i + 3i64; }
+        }
+        a.v[a.n] = v;
+        a.n = a.n + 1i64;
+        int64:next = raw past_comma(b, i, to);
+        if (next >= to) { pass a; }
+        if (b[next] == 41u8) {
+            // No comma before the bracket
+            a.ok = (next == (raw past_space(b, i, to)));
+            a.at = next + 1i64;
+            pass a;
+        }
+        i = next;
+    }
+    pass a;
+};
+
+func:fine = int64(int64:q60) pure never fails { pass ((q60 + 8388608i64) >> 24i64); };     // from 60 fractional bits to 36
+
+pub func:rotation = Affine(int64:turns) pure never fails {
+    SinCos:t = raw cordic_sin_cos_q60(turns);
+    int64:s = raw fine(t.sin);
+    int64:c = raw fine(t.cos);
+    pass Affine{ a: c, b: s, c: 0i64 - s, d: c, e: 0i64, f: 0i64 };
+};
+
+// The tangent with 36 fractional bits, or more than any map may have.
+func:tangent = int64(int64:turns) pure never fails {
+    SinCos:t = raw cordic_sin_cos_q60(turns);
+    pass (is (t.cos == 0i64) : INT64_MOST : raw mul_div_round(t.sin, AFFINE_ONE, t.cos));
+};
+
+// The list b[from...to] of transform functions, of which the last is used first. Not ok when it has an error. `css` allows units, and the functions that only
+// style sheets have.
+pub func:parse_transform_list = TransformResult(fixed uint8[]:b, int64:from, int64:to, bool:css) never fails {
+    TransformResult:bad = TransformResult{ ok: false, map: IDENTITY };
+    if ((from < 0i64) || (to > b.len)) { pass bad; }
+    Affine:m = IDENTITY;
+    int64:i = raw past_space(b, from, to);
+    if (css && (raw starts(b, i, to, "none", true))) { pass TransformResult{ ok: (raw past_space(b, i + 4i64, to)) >= to, map: IDENTITY }; }
+    while (i < to) decreases (to - i) {
+        int64:begin = i;
+        int64:open = i;
+        while (open < to) decreases (to - open) {
+            if (((raw small(b[open])) < 97u8) || ((raw small(b[open])) > 122u8)) { break; }
+            open = open + 1i64;
+        }
+        int64:bracket = is (css) : open : raw past_space(b, open, to);
+        if (bracket >= to) { pass bad; }
+        if (b[bracket] != 40u8) { pass bad; }
+        int64:len = open - i;
+        Affine:n = IDENTITY;
+        Args:a = Args{ v: [0i64, 0i64, 0i64, 0i64, 0i64, 0i64], n: 0i64, at: to, ok: false };
+        int64:inside = bracket + 1i64;
+        if ((len == 6i64) && (raw starts(b, i, to, "matrix", css))) {
+            a = raw arguments(b, inside, to, 4i64, false, css);
+            if (a.n != 6i64) { pass bad; }
+            n = Affine{ a: a.v[0i64], b: a.v[1i64], c: a.v[2i64], d: a.v[3i64], e: a.v[4i64], f: a.v[5i64] };
+        }
+        else if ((len == 9i64) && (raw starts(b, i, to, "translate", css))) {
+            a = raw arguments(b, inside, to, 0i64, false, css);
+            if (a.n > 2i64) { pass bad; }
+            n = raw shifted(a.v[0i64], a.v[1i64]);
+        }
+        else if ((len == 5i64) && (raw starts(b, i, to, "scale", css))) {
+            a = raw arguments(b, inside, to, 2i64, false, css);
+            if (a.n > 2i64) { pass bad; }
+            n.a = a.v[0i64];
+            n.d = is (a.n == 2i64) : a.v[1i64] : a.v[0i64];
+        }
+        else if ((len == 6i64) && (raw starts(b, i, to, "rotate", css))) {
+            a = raw arguments(b, inside, to, 1i64, true, css);
+            if ((a.n != 1i64) && (a.n != 3i64)) { pass bad; }
+            n = raw rotation(raw turns_of_degrees(a.v[0i64]));
+            if (a.n == 3i64) {
+                Point:back = raw apply_direction(n, a.v[1i64], a.v[2i64]);
+                n.e = raw sum(a.v[1i64], 0i64 - back.x);
+                n.f = raw sum(a.v[2i64], 0i64 - back.y);
+            }
+        }
+        else if ((len == 5i64) && ((raw starts(b, i, to, "skewX", false)) || (css && (raw starts(b, i, to, "skewx", true))))) {
+            a = raw arguments(b, inside, to, 1i64, true, css);
+            if (a.n != 1i64) { pass bad; }
+            n.c = raw tangent(raw turns_of_degrees(a.v[0i64]));
+        }
+        else if ((len == 5i64) && ((raw starts(b, i, to, "skewY", false)) || (css && (raw starts(b, i, to, "skewy", true))))) {
+            a = raw arguments(b, inside, to, 1i64, true, css);
+            if (a.n != 1i64) { pass bad; }
+            n.b = raw tangent(raw turns_of_degrees(a.v[0i64]));
+        }
+        else if (css && (len == 10i64) && (raw starts(b, i, to, "translatex", true))) {
+            a = raw arguments(b, inside, to, 0i64, false, css);
+            if (a.n != 1i64) { pass bad; }
+            n.e = a.v[0i64];
+        }
+        else if (css && (len == 10i64) && (raw starts(b, i, to, "translatey", true))) {
+            a = raw arguments(b, inside, to, 0i64, false, css);
+            if (a.n != 1i64) { pass bad; }
+            n.f = a.v[0i64];
+        }
+        else if (css && (len == 6i64) && (raw starts(b, i, to, "scalex", true))) {
+            a = raw arguments(b, inside, to, 1i64, false, css);
+            if (a.n != 1i64) { pass bad; }
+            n.a = a.v[0i64];
+        }
+        else if (css && (len == 6i64) && (raw starts(b, i, to, "scaley", true))) {
+            a = raw arguments(b, inside, to, 1i64, false, css);
+            if (a.n != 1i64) { pass bad; }
+            n.d = a.v[0i64];
+        }
+        if ((!a.ok) || (a.n < 1i64)) { pass bad; }
+        // Only the whole has to be a map with which something can be drawn, but a part that is too large spoils it
+        if (((raw abs64(n.a)) >= AFFINE_MOST) || ((raw abs64(n.b)) >= AFFINE_MOST) || ((raw abs64(n.c)) >= AFFINE_MOST) || ((raw abs64(n.d)) >= AFFINE_MOST)) { m = NOT_DRAWABLE; }
+        else { m = raw compose(m, n); }
+        i = raw past_comma(b, a.at, to);
+        if ((i >= to) && ((raw past_space(b, a.at, to)) < to)) { pass bad; }        // a comma at the end
+        if (i <= begin) { pass bad; }
+    }
+    pass TransformResult{ ok: true, map: m };
+};
+
+// --- viewBox and preserveAspectRatio
+
+#[derive(Copy)]
+pub struct:ViewBox = { bool:ok; int64:x; int64:y; int64:w; int64:h; };
+pub fixed ViewBox:NO_VIEW_BOX = ViewBox{ ok: false, x: 0i64, y: 0i64, w: 0i64, h: 0i64 };
+
+// Four numbers. An error or a negative size is the same as no viewBox; one without a width or height is ok, and shows nothing.
+pub func:parse_view_box = ViewBox(fixed uint8[]:b, int64:from, int64:to) never fails {
+    if ((from < 0i64) || (to > b.len)) { pass NO_VIEW_BOX; }
+    int64[4]:v = [0i64, 0i64, 0i64, 0i64];
+    int64:i = raw past_space(b, from, to);
+    int64:n = 0i64;
+    while (n < 4i64) decreases (4i64 - n) {
+        Decimal:d = raw parse_decimal_fixed(b, i, to, LOCAL_BITS);
+        if ((!d.ok) || d.big) { pass NO_VIEW_BOX; }
+        v[n] = d.value;
+        i = is (n < 3i64) : raw past_comma(b, d.next, to) : raw past_space(b, d.next, to);
+        n = n + 1i64;
+    }
+    if ((i < to) || (v[2i64] < 0i64) || (v[3i64] < 0i64)) { pass NO_VIEW_BOX; }
+    pass ViewBox{ ok: true, x: v[0i64], y: v[1i64], w: v[2i64], h: v[3i64] };
+};
+
+func:place = int64(fixed uint8[]:b, int64:at, int64:to, bool:y) never fails {
+    if (raw starts(b, at, to, is (y) : "YMin" : "xMin", false)) { pass 0i64; }
+    if (raw starts(b, at, to, is (y) : "YMid" : "xMid", false)) { pass 1i64; }
+    if (raw starts(b, at, to, is (y) : "YMax" : "xMax", false)) { pass 2i64; }
+    pass -1i64;
+};
+
+// [defer] none | xMinYMin ... xMaxYMax [meet | slice]. The default for one with an error.
+pub func:parse_aspect = Aspect(fixed uint8[]:b, int64:from, int64:to) never fails {
+    if ((from < 0i64) || (to > b.len)) { pass ASPECT_DEFAULT; }
+    int64:i = raw past_space(b, from, to);
+    if (raw starts(b, i, to, "defer", false)) { i = raw past_space(b, i + 5i64, to); }
+    Aspect:a = ASPECT_DEFAULT;
+    if (raw starts(b, i, to, "none", false)) {
+        a.fit = Fit.None;
+        i = i + 4i64;
+    } else {
+        a.x = raw place(b, i, to, false);
+        a.y = raw place(b, i + 4i64, to, true);
+        if ((a.x < 0i64) || (a.y < 0i64)) { pass ASPECT_DEFAULT; }
+        i = i + 8i64;
+    }
+    int64:next = raw past_space(b, i, to);
+    if (next >= to) { pass a; }
+    if (next == i) { pass ASPECT_DEFAULT; }
+    if (raw starts(b, next, to, "meet", false)) { next = next + 4i64; }
+    else if (raw starts(b, next, to, "slice", false)) {
+        if (a.fit != Fit.None) { a.fit = Fit.Slice; }
+        next = next + 5i64;
+    }
+    pass (is ((raw past_space(b, next, to)) >= to) : a : ASPECT_DEFAULT);
+};
+
+// Where the view box goes in a rectangle: at its corner (0, 0), and w wide and h high. NOT_DRAWABLE when one of them is empty.
+pub func:view_box_map = Affine(ViewBox:v, Aspect:a, int64:w, int64:h) pure never fails {
+    if ((v.w <= 0i64) || (v.h <= 0i64) || (w <= 0i64) || (h <= 0i64)) { pass NOT_DRAWABLE; }
+    int64:sx = raw mul_div_round(w, AFFINE_ONE, v.w);
+    int64:sy = raw mul_div_round(h, AFFINE_ONE, v.h);
+    int64:x = 0i64;
+    int64:y = 0i64;
+    if (a.fit != Fit.None) {
+        bool:wide = (((w => int128) * (v.h => int128)) > ((h => int128) * (v.w => int128)));     // the rectangle is wider than the box
+        if (wide == (a.fit == Fit.Slice)) { sy = sx; } else { sx = sy; }
+        // What is left over, or sticks out. In one direction it is nothing
+        int64:scaled_w = raw mul_shift_round(v.w, sx, AFFINE_BITS);
+        int64:scaled_h = raw mul_shift_round(v.h, sy, AFFINE_BITS);
+        if (wide == (a.fit == Fit.Slice)) { scaled_w = w; } else { scaled_h = h; }
+        x = is (a.x == 0i64) : 0i64 : (is (a.x == 1i64) : (w - scaled_w) / 2i64 : w - scaled_w);
+        y = is (a.y == 0i64) : 0i64 : (is (a.y == 1i64) : (h - scaled_h) / 2i64 : h - scaled_h);
+    }
+    if ((sx >= AFFINE_MOST) || (sy >= AFFINE_MOST) || (sx <= 0i64) || (sy <= 0i64)) { pass NOT_DRAWABLE; }
+    pass Affine{ a: sx, b: 0i64, c: 0i64, d: sy, e: raw sum(x, 0i64 - (raw mul_shift_round(v.x, sx, AFFINE_BITS))), f: raw sum(y, 0i64 - (raw mul_shift_round(v.y, sy, AFFINE_BITS))) };
+};

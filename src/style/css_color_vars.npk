@@ -1,0 +1,375 @@
+mod:css_color_vars;
+
+// Values of properties and attributes: colours, among them those that the theme of the host decides, lengths with units, and parts of a whole.
+use "../contracts/compiled_ir.npk".{SvgPaintSlot, SvgSlotKind};
+use "../contracts/svg_types.npk".*;
+use "../geom/fixed_math.npk".*;
+use "../xml/names.npk".{colour_named};
+use "../xml/xml_tokenizer.npk".{same_text};
+
+func:is_space = bool(uint8:c) pure never fails { pass ((c == 32u8) || (c == 10u8) || (c == 9u8) || (c == 13u8) || (c == 12u8)); };
+
+#[derive(Copy)]
+pub struct:Span = { int64:from; int64:to; };
+
+// b[from...to] without white space at both ends.
+pub func:trimmed = Span(fixed uint8[]:b, int64:from, int64:to) never fails {
+    Span:s = Span{ from: raw max64(from, 0i64), to: raw min64(to, b.len) };
+    while (s.from < s.to) decreases (s.to - s.from) {
+        if (!(raw is_space(b[s.from]))) { break; }
+        s.from = s.from + 1i64;
+    }
+    while (s.to > s.from) decreases (s.to - s.from) {
+        if (!(raw is_space(b[s.to - 1i64]))) { break; }
+        s.to = s.to - 1i64;
+    }
+    pass s;
+};
+
+// Whether b[at...to] begins with `word`, which has small letters only, in letters of any size.
+pub func:begins = bool(fixed uint8[]:b, int64:at, int64:to, string:word) never fails {
+    fixed uint8[]:w = string_bytes(word);
+    if ((at < 0i64) || (to > b.len) || (w.len > to - at)) { pass false; }
+    int64:i = 0i64;
+    while (i < w.len) decreases (w.len - i) {
+        uint8:c = b[at + i];
+        if ((is ((c >= 65u8) && (c <= 90u8)) : c + 32u8 : c) != w[i]) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+pub func:is_word = bool(fixed uint8[]:b, Span:s, string:word) never fails {
+    if (string_bytes(word).len != s.to - s.from) { pass false; }
+    pass (raw begins(b, s.from, s.to, word));
+};
+
+// --- Lengths
+
+#[derive(Copy)]
+pub enum:LengthUnit = { User; Percent; Em; Ex; };
+
+#[derive(Copy)]
+pub struct:Length = { bool:ok; LengthUnit:kind; int64:v; };      // of units, with 24 fractional bits. 1% is 1
+
+pub fixed Length:NO_LENGTH = Length{ ok: false, kind: LengthUnit.User, v: 0i64 };
+
+pub func:user_length = Length(int64:v) pure never fails { pass Length{ ok: true, kind: LengthUnit.User, v: v }; };
+
+func:in_units = Length(int64:v, int64:num, int64:den) pure never fails {
+    int64:r = raw mul_div_round(v, num, den);
+    pass Length{ ok: (raw abs64(r)) < LOCAL_MOST, kind: LengthUnit.User, v: r };
+};
+
+#[derive(Copy)]
+pub struct:LengthAt = { Length:length; int64:next; };
+
+// The length at b[at...to], and what is behind it.
+pub func:length_at = LengthAt(fixed uint8[]:b, int64:at, int64:to) never fails {
+    Decimal:d = raw parse_decimal_fixed(b, at, to, LOCAL_BITS);
+    if ((!d.ok) || d.big) { pass LengthAt{ length: NO_LENGTH, next: at }; }
+    Length:l = raw user_length(d.value);
+    int64:n = d.next;
+    if (n < to) {
+        uint8:c = b[n];
+        if (c == 37u8) {
+            l.kind = LengthUnit.Percent;
+            pass LengthAt{ length: l, next: n + 1i64 };
+        }
+        int64:letters = n;
+        while (letters < to) decreases (to - letters) {
+            uint8:u = b[letters];
+            if (!(((u >= 97u8) && (u <= 122u8)) || ((u >= 65u8) && (u <= 90u8)))) { break; }
+            letters = letters + 1i64;
+        }
+        if (letters > n) {
+            Span:s = Span{ from: n, to: letters };
+            if (raw is_word(b, s, "px")) { l = raw user_length(d.value); }
+            else if (raw is_word(b, s, "pt")) { l = raw in_units(d.value, 4i64, 3i64); }
+            else if (raw is_word(b, s, "pc")) { l = raw in_units(d.value, 16i64, 1i64); }
+            else if (raw is_word(b, s, "in")) { l = raw in_units(d.value, 96i64, 1i64); }
+            else if (raw is_word(b, s, "cm")) { l = raw in_units(d.value, 9600i64, 254i64); }
+            else if (raw is_word(b, s, "mm")) { l = raw in_units(d.value, 960i64, 254i64); }
+            else if (raw is_word(b, s, "em")) { l.kind = LengthUnit.Em; }
+            else if (raw is_word(b, s, "ex")) { l.kind = LengthUnit.Ex; }
+            else { l = NO_LENGTH; }
+            n = letters;
+        }
+    }
+    pass LengthAt{ length: l, next: n };
+};
+
+// The length that is all of b[from...to].
+pub func:parse_svg_length = Length(fixed uint8[]:b, int64:from, int64:to) never fails {
+    Span:s = raw trimmed(b, from, to);
+    LengthAt:l = raw length_at(b, s.from, s.to);
+    pass (is (l.next == s.to) : l.length : NO_LENGTH);
+};
+
+// In user units: `font_size` is for em and ex, and `whole` is what 100% are.
+pub func:length_in = int64(Length:l, int64:font_size, int64:whole) pure never fails {
+    int64:v = l.v;
+    if (l.kind == LengthUnit.Percent) { v = raw mul_div_round(l.v, whole, 1677721600i64); }
+    else if (l.kind == LengthUnit.Em) { v = raw mul_shift_round(l.v, font_size, LOCAL_BITS); }
+    else if (l.kind == LengthUnit.Ex) { v = raw mul_shift_round(l.v, font_size, LOCAL_BITS + 1i64); }
+    pass (raw clamp64(v, 1i64 - LOCAL_MOST, LOCAL_MOST - 1i64));
+};
+
+#[derive(Copy)]
+pub struct:Part = { bool:ok; int64:v; };
+
+// A number or a percentage of 1, from 0 to 1, with 16 fractional bits.
+pub func:parse_part = Part(fixed uint8[]:b, int64:from, int64:to) never fails {
+    Span:s = raw trimmed(b, from, to);
+    Decimal:d = raw parse_decimal_fixed(b, s.from, s.to, LOCAL_BITS);
+    if (!d.ok) { pass Part{ ok: false, v: 0i64 }; }
+    int64:v = d.value;
+    int64:n = d.next;
+    if (n < s.to) {
+        if (b[n] == 37u8) {
+            v = raw mul_div_round(v, 1i64, 100i64);
+            n = n + 1i64;
+        }
+    }
+    pass Part{ ok: n == s.to, v: raw clamp64((v + 128i64) >> 8i64, 0i64, Q16) };
+};
+
+// --- Colours
+
+pub func:argb = uint32(int64:a, int64:r, int64:g, int64:b) pure never fails {
+    pass ((a << 24i64) | (r << 16i64) | (g << 8i64) | b) =>! uint32;
+};
+
+func:hex_digit = int64(uint8:c) pure never fails {
+    if ((c >= 48u8) && (c <= 57u8)) { pass (c - 48u8) => int64; }
+    if ((c >= 97u8) && (c <= 102u8)) { pass (c - 87u8) => int64; }
+    if ((c >= 65u8) && (c <= 70u8)) { pass (c - 55u8) => int64; }
+    pass -1i64;
+};
+
+#[derive(Copy)]
+pub struct:ParsedColour = { bool:ok; uint32:argb; };
+fixed ParsedColour:NO_COLOUR = ParsedColour{ ok: false, argb: 0u32 };
+
+func:hex_colour = ParsedColour(fixed uint8[]:b, int64:from, int64:to) never fails {
+    int64:n = to - from;
+    if ((n != 3i64) && (n != 4i64) && (n != 6i64) && (n != 8i64)) { pass NO_COLOUR; }
+    int64[8]:d = [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 15i64, 15i64];
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:h = raw hex_digit(b[from + i]);
+        if (h < 0i64) { pass NO_COLOUR; }
+        if (n < 5i64) {
+            d[2i64 * i] = h;
+            d[(2i64 * i) + 1i64] = h;
+        } else { d[i] = h; }
+        i = i + 1i64;
+    }
+    pass ParsedColour{ ok: true, argb: raw argb((d[6i64] << 4i64) | d[7i64], (d[0i64] << 4i64) | d[1i64], (d[2i64] << 4i64) | d[3i64], (d[4i64] << 4i64) | d[5i64]) };
+};
+
+// v / most as one of 256 steps, for two numbers with the same fractional bits.
+func:byte_of = int64(int64:v, int64:most) pure never fails { pass (raw clamp64(raw mul_div_round(v, 255i64, most), 0i64, 255i64)); };
+
+fixed int64:ONE = 16777216i64;           // with 24 fractional bits
+fixed int64:HUNDRED = 1677721600i64;
+
+// One of the three channels of hsl(), as CSS Color 4 computes it: `turn` is the hue as a part of 360 steps with 24 fractional bits.
+func:hue_channel = int64(int64:low, int64:high, int64:degrees) pure never fails {
+    int64:h = degrees % 6039797760i64;
+    if (h < 0i64) { h = h + 6039797760i64; }
+    if (h < 60i64 * ONE) { pass low + (raw mul_div_round(high - low, h, 60i64 * ONE)); }
+    if (h < 180i64 * ONE) { pass high; }
+    if (h < 240i64 * ONE) { pass low + (raw mul_div_round(high - low, (240i64 * ONE) - h, 60i64 * ONE)); }
+    pass low;
+};
+
+// rgb(), rgba(), hsl() or hsla() from the bracket at b[from] to the one that ends b[...to]: three or four numbers with commas, or with spaces and a slash.
+func:function_colour = ParsedColour(fixed uint8[]:b, int64:from, int64:to, bool:hsl) never fails {
+    if (to - from < 2i64) { pass NO_COLOUR; }
+    if ((b[from] != 40u8) || (b[to - 1i64] != 41u8)) { pass NO_COLOUR; }
+    int64[4]:v = [0i64, 0i64, 0i64, 16777216i64];
+    bool[4]:percent = [false, false, false, false];
+    int64:i = from + 1i64;
+    int64:stop = to - 1i64;
+    int64:n = 0i64;
+    bool:commas = false;
+    while (n < 4i64) decreases (4i64 - n) {
+        while (i < stop) decreases (stop - i) {
+            if (!(raw is_space(b[i]))) { break; }
+            i = i + 1i64;
+        }
+        Decimal:d = raw parse_decimal_fixed(b, i, stop, LOCAL_BITS);
+        if (!d.ok) { pass NO_COLOUR; }
+        v[n] = d.value;
+        i = d.next;
+        if (i < stop) {
+            if (b[i] == 37u8) {
+                percent[n] = true;
+                i = i + 1i64;
+            }
+            else if (hsl && (n == 0i64)) {
+                if (raw begins(b, i, stop, "deg")) { i = i + 3i64; }
+                else if (raw begins(b, i, stop, "grad")) { v[n] = raw mul_div_round(d.value, 9i64, 10i64); i = i + 4i64; }
+                else if (raw begins(b, i, stop, "rad")) { v[n] = raw mul_div_round(d.value, 246083499208i64, Q32); i = i + 3i64; }
+                else if (raw begins(b, i, stop, "turn")) { v[n] = raw mul_div_round(d.value, 360i64, 1i64); i = i + 4i64; }
+            }
+        }
+        n = n + 1i64;
+        while (i < stop) decreases (stop - i) {
+            if (!(raw is_space(b[i]))) { break; }
+            i = i + 1i64;
+        }
+        if (i >= stop) { break; }
+        if (b[i] == 44u8) {
+            if ((n > 1i64) && (!commas)) { pass NO_COLOUR; }
+            commas = true;
+            i = i + 1i64;
+        } else {
+            if (commas) { pass NO_COLOUR; }
+            if ((b[i] == 47u8) != (n == 3i64)) { pass NO_COLOUR; }
+            if (n == 3i64) { i = i + 1i64; }
+        }
+    }
+    if ((n < 3i64) || (i < stop)) { pass NO_COLOUR; }
+    int64:alpha = raw byte_of(v[3i64], is (percent[3i64]) : HUNDRED : ONE);
+    if (!hsl) {
+        int64[3]:c = [0i64, 0i64, 0i64];
+        int64:k = 0i64;
+        while (k < 3i64) decreases (3i64 - k) {
+            c[k] = raw byte_of(v[k], is (percent[k]) : HUNDRED : 255i64 * ONE);
+            k = k + 1i64;
+        }
+        pass ParsedColour{ ok: true, argb: raw argb(alpha, c[0i64], c[1i64], c[2i64]) };
+    }
+    if (percent[0i64]) { pass NO_COLOUR; }
+    int64:s = raw mul_div_round(raw clamp64(v[1i64], 0i64, HUNDRED), 1i64, 100i64);
+    int64:l = raw mul_div_round(raw clamp64(v[2i64], 0i64, HUNDRED), 1i64, 100i64);
+    int64:ls = raw mul_shift_round(l, s, LOCAL_BITS);
+    int64:high = is (2i64 * l <= ONE) : l + ls : l + s - ls;
+    int64:low = (2i64 * l) - high;
+    pass ParsedColour{ ok: true, argb: raw argb(alpha, raw byte_of(raw hue_channel(low, high, v[0i64] + (120i64 * ONE)), ONE), raw byte_of(raw hue_channel(low, high, v[0i64]), ONE),
+                                                raw byte_of(raw hue_channel(low, high, v[0i64] - (120i64 * ONE)), ONE)) };
+};
+
+// A colour that the document says itself, which is all of b[from...to]. An ICC colour behind it is left out, as SVG 1.1 allows.
+pub func:parse_plain_colour = ParsedColour(fixed uint8[]:b, int64:from, int64:to) never fails {
+    Span:s = raw trimmed(b, from, to);
+    int64:i = s.from;
+    while (i < s.to) decreases (s.to - i) {
+        if (raw is_space(b[i])) {
+            Span:rest = raw trimmed(b, i, s.to);
+            if (raw begins(b, rest.from, rest.to, "icc-color(")) {
+                s.to = i;
+                break;
+            }
+        }
+        i = i + 1i64;
+    }
+    if (s.from >= s.to) { pass NO_COLOUR; }
+    if (b[s.from] == 35u8) { pass (raw hex_colour(b, s.from + 1i64, s.to)); }
+    if (raw begins(b, s.from, s.to, "rgba(")) { pass (raw function_colour(b, s.from + 4i64, s.to, false)); }
+    if (raw begins(b, s.from, s.to, "rgb(")) { pass (raw function_colour(b, s.from + 3i64, s.to, false)); }
+    if (raw begins(b, s.from, s.to, "hsla(")) { pass (raw function_colour(b, s.from + 4i64, s.to, true)); }
+    if (raw begins(b, s.from, s.to, "hsl(")) { pass (raw function_colour(b, s.from + 3i64, s.to, true)); }
+    if (raw is_word(b, s, "transparent")) { pass ParsedColour{ ok: true, argb: 0u32 }; }
+    int64:named = raw colour_named(b, s.from, s.to);
+    if (named < 0i64) { pass NO_COLOUR; }
+    pass ParsedColour{ ok: true, argb: (4278190080i64 | named) =>! uint32 };
+};
+
+// --- Slots
+
+// The paints of a drawing, and the variables that they name. Both are as they go into the asset, but for the names, which are still in the text.
+pub struct:PaintSlots = { List<SvgPaintSlot>:slots; List<Span>:names; bool:full; };
+
+pub fixed int64:MAX_VARIABLES = 64i64;
+pub fixed int64:MAX_FALLBACKS = 8i64;           // behind each other
+
+pub func:paint_slots = PaintSlots() never fails {
+    pass PaintSlots{ slots: raw list_init::<SvgPaintSlot>(16i64), names: raw list_init::<Span>(4i64), full: false };
+};
+
+// The place of a slot, which may be one that was there before.
+pub func:slot_of = int64(PaintSlots->:p, SvgPaintSlot:s) never fails {
+    int64:i = p.slots.count;
+    int64:least = raw max64(0i64, i - 64i64);
+    while (i > least) decreases (i - least) {
+        i = i - 1i64;
+        SvgPaintSlot:q = p.slots[i];
+        if ((q.kind == s.kind) && (q.color == s.color) && (q.name == s.name) && (q.fallback == s.fallback)) { pass i; }
+    }
+    drop list_push(@p.slots, s);
+    pass p.slots.count - 1i64;
+};
+
+pub func:literal_slot = int64(PaintSlots->:p, uint32:argb) never fails {
+    pass (raw slot_of(p, SvgPaintSlot{ kind: SvgSlotKind.Literal, color: argb, name: 0i64, fallback: -1i64 }));
+};
+
+pub func:special_slot = int64(PaintSlots->:p, SvgSlotKind:kind) never fails {
+    pass (raw slot_of(p, SvgPaintSlot{ kind: kind, color: 0u32, name: 0i64, fallback: -1i64 }));
+};
+
+func:variable = int64(fixed uint8[]:b, PaintSlots->:p, Span:name) never fails {
+    int64:i = 0i64;
+    while (i < p.names.count) decreases (p.names.count - i) {
+        Span:n = p.names[i];
+        if (n.to - n.from == name.to - name.from) { if (raw same_text(b, n.from, name.from, name.to - name.from)) { pass i; } }
+        i = i + 1i64;
+    }
+    if (p.names.count >= MAX_VARIABLES) {
+        p.full = true;
+        pass 0i64;
+    }
+    drop list_push(@p.names, name);
+    pass i;
+};
+
+func:in_name = bool(uint8:c) pure never fails {
+    pass (((c >= 97u8) && (c <= 122u8)) || ((c >= 65u8) && (c <= 90u8)) || ((c >= 48u8) && (c <= 57u8)) || (c == 45u8) || (c == 95u8) || (c >= 128u8));
+};
+
+// A colour, currentColor, or var(--name, one of these), as the place of its slot, or -1 for none of them. `otherwise` is the slot that a variable without a
+// fallback of its own gets, or -1: what the property would be if it weren't there. More than MAX_VARIABLES different variables set p.full.
+pub func:parse_svg_color_or_slot = int64(fixed uint8[]:b, int64:from, int64:to, PaintSlots->:p, int64:otherwise) never fails {
+    Span:s = raw trimmed(b, from, to);
+    int64[8]:names = [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64];
+    int64:depth = 0i64;
+    int64:slot = otherwise;
+    bool:last = false;
+    while ((raw begins(b, s.from, s.to, "var(")) && (!last)) decreases (s.to - s.from) {
+        if ((b[s.to - 1i64] != 41u8) || (depth >= MAX_FALLBACKS)) { pass -1i64; }
+        Span:inner = raw trimmed(b, s.from + 4i64, s.to - 1i64);
+        if (!(raw begins(b, inner.from, inner.to, "--"))) { pass -1i64; }
+        int64:end_of_name = inner.from + 2i64;
+        while (end_of_name < inner.to) decreases (inner.to - end_of_name) {
+            if (!(raw in_name(b[end_of_name]))) { break; }
+            end_of_name = end_of_name + 1i64;
+        }
+        if (end_of_name == inner.from + 2i64) { pass -1i64; }
+        names[depth] = raw variable(b, p, Span{ from: inner.from, to: end_of_name });
+        depth = depth + 1i64;
+        Span:rest = raw trimmed(b, end_of_name, inner.to);
+        last = true;
+        if (rest.from < rest.to) {
+            if (b[rest.from] != 44u8) { pass -1i64; }
+            s = raw trimmed(b, rest.from + 1i64, rest.to);
+            last = false;
+        }
+    }
+    if (!last) {
+        if (raw is_word(b, s, "currentcolor")) { slot = raw special_slot(p, SvgSlotKind.CurrentColor); }
+        else if ((depth > 0i64) && (raw is_word(b, s, "none"))) { slot = raw special_slot(p, SvgSlotKind.None); }
+        else {
+            ParsedColour:c = raw parse_plain_colour(b, s.from, s.to);
+            if (!c.ok) { pass -1i64; }
+            slot = raw literal_slot(p, c.argb);
+        }
+    }
+    while (depth > 0i64) decreases depth {
+        depth = depth - 1i64;
+        slot = raw slot_of(p, SvgPaintSlot{ kind: SvgSlotKind.ThemeVar, color: 0u32, name: names[depth], fallback: slot });
+    }
+    pass slot;
+};
