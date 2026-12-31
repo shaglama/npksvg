@@ -133,6 +133,7 @@ struct:Frame = {
 // Everything that a compile works with, and that is used again by the next one.
 pub struct:SvgWork = {
     SvgBudget:budget;
+    int64:em_square;            // SvgCompileOptions.em_square
     SvgStatus:status;
     TextStore:text;
     XmlTree:xml;
@@ -175,7 +176,7 @@ pub func:svg_work = SvgWork(SvgBudget:b, fixed uint8[]:lang) never fails {
     int64:i = 0i64;
     while (i < lang.len) decreases (lang.len - i) { said[i] = lang[i]; i = i + 1i64; }
     pass SvgWork{
-        budget: b, status: SVG_FINE, text: raw text_store(), xml: raw xml_tree(), css: raw style_sheet(b), paints: move(paints), rules: raw list_init::<ElementRules>(32i64),
+        budget: b, em_square: 0i64, status: SVG_FINE, text: raw text_store(), xml: raw xml_tree(), css: raw style_sheet(b), paints: move(paints), rules: raw list_init::<ElementRules>(32i64),
         docs: raw list_init::<SvgDoc>(1i64), ids: raw list_init::<int64>(16i64), spare: raw list_init::<int64>(16i64), around: raw list_init::<int64>(16i64), styles: move(styles), dashes: raw list_init::<Length>(4i64),
         tree: raw list_init::<TreeNode>(12i64), frames: raw list_init::<Frame>(16i64), frame_count: 0i64, way: raw list_init::<int64>(4i64), features: 0i64,
         lang: move(said), lang_len: lang.len };
@@ -1282,8 +1283,12 @@ pub func:root_view = RootView(SvgWork->:w, int64:doc) never fails {
     bool:has_h = (lh.ok && (lh.kind != LengthUnit.Percent) && (lh.v >= 0i64));
     int64:width = is (has_w) : raw length_in(lw, font, 0i64) : (is (v.ok) : v.w : 300i64 * LOCAL_ONE);
     int64:height = is (has_h) : raw length_in(lh, font, 0i64) : (is (v.ok) : v.h : 150i64 * LOCAL_ONE);
+    if ((w.em_square > 0i64) && (doc == 0i64)) {
+        if (!has_w) { width = (raw min64(w.em_square, 65536i64)) * LOCAL_ONE; }
+        if (!has_h) { height = (raw min64(w.em_square, 65536i64)) * LOCAL_ONE; }
+    }
     // A side that isn't given keeps the proportions of the view box
-    if (v.ok && (v.w > 0i64) && (v.h > 0i64)) {
+    else if (v.ok && (v.w > 0i64) && (v.h > 0i64)) {
         if (has_w && (!has_h)) { height = raw mul_div_round(width, v.h, v.w); }
         if (has_h && (!has_w)) { width = raw mul_div_round(height, v.w, v.h); }
     }

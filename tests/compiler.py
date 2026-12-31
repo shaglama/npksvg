@@ -20,9 +20,9 @@ def svg(inside: str, attributes: str = 'viewBox="0 0 100 100"') -> str:
 
 
 def compiled(documents: list, ids: bool = False, text: bool = False, root: str = "", extent: int = 0, nodes: int = 0, commands: int = 0, folder: Path | None = None,
-             both: bool = False) -> list:
+             both: bool = False, glyph: bool = False) -> list:
     """An Asset for each document, or the name of an error"""
-    cases = [(0, ids + 2 * text, len(root), extent, nodes, commands, root.encode() + (d.encode() if isinstance(d, str) else d)) for d in documents]
+    cases = [(0, ids + 2 * text + 8 * glyph, len(root), extent, nodes, commands, root.encode() + (d.encode() if isinstance(d, str) else d)) for d in documents]
     out = []
     for code, at, expanded, memory, data in program.batch([str(folder)] if folder else [], cases, both=both):
         if code:

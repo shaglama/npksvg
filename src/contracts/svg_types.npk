@@ -53,10 +53,11 @@ pub struct:SvgCompileOptions = {
     bool:keep_ids;                  // every node says from which element it comes, for hit tests
     string:lang;                    // for systemLanguage
     string:root_id;                 // draws only the element with this id, where it is. "" for all of the document
+    int64:em_square;                // for a glyph of a font, how many units its em square has: that is what the document stands in, and how large it is when it doesn't say so. Otherwise 0
 };
 
 pub func:svg_options = SvgCompileOptions() never fails {
-    pass SvgCompileOptions{ budget: SVG_BUDGET, max_render_extent_px: 4096i64, keep_ids: false, lang: "en", root_id: "" };
+    pass SvgCompileOptions{ budget: SVG_BUDGET, max_render_extent_px: 4096i64, keep_ids: false, lang: "en", root_id: "", em_square: 0i64 };
 };
 
 // Coordinates and lengths of an element are in its own units, with 24 fractional bits and below 2^31 in size.

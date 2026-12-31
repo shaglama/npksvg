@@ -101,12 +101,13 @@ func:put_record = NIL(Out->:o, SvgRecord:r) never fails {
     pass NIL;
 };
 
-// n[0] is what to do. 0: compiles. n[1]: 1 to keep ids, 2 for boxes as text, 4 to emit the asset and search it as 5 does, and to give back only whether that went well. n[2]: the first so many bytes are root_id. n[3]: max_render_extent_px. n[4] and n[5]: other limits of nodes and
+// n[0] is what to do. 0: compiles. n[1]: 1 to keep ids, 2 for boxes as text, 4 to emit the asset and search it as 5 does, and to give back only whether that went well, 8 for a glyph whose em square has 1,000 units. n[2]: the first so many bytes are root_id. n[3]: max_render_extent_px. n[4] and n[5]: other limits of nodes and
 // commands. The answer is the error, its place, and the words.
 func:do_compile = NIL(fixed uint8[]:b, Case:c, Out->:o, string:folder) never fails {
     TestHooks:hooks = TestHooks{ folder: string_concat(folder, ""), text: (c.n[1i64] & 2i64) != 0i64 };
     SvgCompileOptions:options = raw svg_options();
     options.keep_ids = ((c.n[1i64] & 1i64) != 0i64);
+    options.em_square = is ((c.n[1i64] & 8i64) != 0i64) : 1000i64 : 0i64;
     int64:i = c.from;
     while (i < c.from + c.n[2i64]) decreases (c.from + c.n[2i64] - i) {
         // Ids of tests have small letters and digits

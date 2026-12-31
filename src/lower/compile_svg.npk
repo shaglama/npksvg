@@ -1653,6 +1653,7 @@ func:arena_bytes = int64(SvgWork->:w, SvgLowering->:l) never fails {
 pub func:compile_svg_bytes<H: SvgHooks> = CompiledSvg(fixed uint8[]:bytes, SvgCompileOptions->:options, H->:hooks) never fails {
     SvgBudget:b = options.budget;
     SvgWork:w = raw svg_work(b, string_bytes(options.lang));
+    w.em_square = options.em_square;
     SvgCompileStats:stats = SvgCompileStats{ text_bytes: 0i64, xml_nodes: 0i64, expanded_nodes: 0i64, commands: 0i64, style_ops: 0i64, arena_bytes: 0i64 };
     List<uint32>:nothing = raw list_init::<uint32>(0i64);
     SvgStatus:s = raw unwrap_svg_or_svgz_utf8(bytes, b, @w.text);

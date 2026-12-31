@@ -179,5 +179,12 @@ assert compiled([svg(M.format("") + L.format("M0 0" + "h1" * 400000, ALL))]) == 
 # --- Lines whose width doesn't depend on the size stay lines
 a = one(svg('<path d="M10 10H90" fill="none" stroke="red" stroke-width="3" vector-effect="non-scaling-stroke" stroke-dasharray="4 2" stroke-linecap="round" stroke-linejoin="bevel"/>'))
 assert kinds(a) == "Stroke" and a.strokes.tolist() == [[3 << 16, 1 | 3 << 4, 4 << 16, 0, 0, 2]] and a.dashes.tolist() == [4 << 16, 2 << 16] and shapes(a, 0) == [[(10, 10), (90, 10)]]
+
+# --- The document of a glyph stands in the em square, and is as large as that where it doesn't say otherwise
+SIZES = {'viewBox="0 0 100 50"': ((0, 0, 100, 50), (100, 50), (1000, 1000)), "": ((0, 0, 300, 150), (300, 150), (1000, 1000)), 'viewBox="1 2 100 50" width="20"': ((1, 2, 100, 50), (20, 10), (20, 1000)),
+         'width="50%" height="40"': ((0, 0, 300, 40), (300, 40), (1000, 40)), 'viewBox="0 0 8 8" width="3" height="4"': ((0, 0, 8, 8), (3, 4), (3, 4))}
+for attributes, (view, alone, glyph) in SIZES.items():
+    a, b = one(svg("<path d='M0 0H9V9z'/>", attributes)), one(svg("<path d='M0 0H9V9z'/>", attributes), glyph=True)
+    assert (a.view, a.size, b.size) == (view, alone, glyph) and b.view == (view if "viewBox" in attributes else (0, 0, *glyph)), (attributes, a.view, a.size, b.view, b.size)
 program.no_floats()
 print(f"WP-14 PASS: {len(LINEAR) + len(RADIAL) + 1} gradients begin and end where they should, {len(TABLE)} ways to clip, mask and layer become the nodes that they should, and so do patterns and markers")
