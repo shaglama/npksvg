@@ -369,8 +369,8 @@ pub func:arc_of = EllipseArc(int64:x0, int64:y0, PathCmd:c, int64:tolerance) pur
 func:scaled = int64(int64:p, int64:bits, int64:r) pure never fails {
     if (r <= 0i64) { pass 0i64; }
     int128:n = is (bits >= 0i64) : (p => int128) << ((raw min64(bits, 63i64)) => int128) : (p => int128) >> ((raw min64(0i64 - bits, 63i64)) => int128);
-    int128:m = r => int128;
-    pass (raw narrowed(is (n < 0i128) : 0i128 - (((m >> 1i128) - n) / m) : (n + (m >> 1i128)) / m));
+    int128:half = (r >> 1i64) => int128;
+    pass (raw divided(is (n < 0i128) : n - half : n + half, r));
 };
 
 // Whether d with so many fractional bits is less than 2: whether half of it is less than 1.

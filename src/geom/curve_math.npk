@@ -126,6 +126,24 @@ pub func:direction_at = Point(Curve:c, int64:t, CurveAt:p, bool:ahead) pure neve
     pass (raw unit_vector(is (ahead) : there.x - here.x : here.x - there.x, is (ahead) : there.y - here.y : here.y - there.y));
 };
 
+// Whether a curve is a line for the eye: its handles are beside the way from end to end by less than a 447th of that, and not before or behind it. Skia takes such a curve for a
+// line when it strokes it, and so do the browsers that use it. Taken as it is, one that begins with a tiny hook would get a cap or corner that looks the wrong way.
+pub func:is_nearly_line = bool(Curve:c) pure never fails {
+    if (c.degree == 1i64) { pass true; }
+    // With 30 bits, sums of two products fit
+    int64:cx = c.cx >> 1i64;
+    int64:cy = c.cy >> 1i64;
+    int64:whole = (cx * cx) + (cy * cy);
+    if (whole < 1048576i64) { pass false; }
+    if (!(raw is_beside(c.ax >> 1i64, c.ay >> 1i64, cx, cy, whole))) { pass false; }
+    pass ((c.degree == 2i64) || (raw is_beside(c.bx >> 1i64, c.by >> 1i64, cx, cy, whole)));
+};
+
+func:is_beside = bool(int64:x, int64:y, int64:cx, int64:cy, int64:whole) pure never fails {
+    int64:along = (x * cx) + (y * cy);
+    pass ((along >= 0i64) && (along <= whole) && ((raw abs64((x * cy) - (y * cx))) <= whole / 447i64));
+};
+
 // --- Lengths
 
 // The nodes and weights of Gauss and Legendre for five points between 0 and 1, with 30 fractional bits. The weights are for twice the interval.
@@ -190,22 +208,31 @@ pub func:length_step = LengthTo(Curve:c, int64:t, int64:tolerance) pure never fa
     pass LengthTo{ t: t + step, len: raw rescaled(whole, 0i64 - c.up) };
 };
 
-// The parameter between t0 and t1 up to which the curve is `len` long from t0 on. It is `whole` long up to t1.
-pub func:parameter_at_length = int64(Curve:c, int64:t0, int64:t1, int64:whole, int64:len) pure never fails {
+// Where on the curve one gets from t on after `len`, if it goes on as fast as there.
+pub func:further = int64(Curve:c, int64:t, int64:len) pure never fails {
+    if (c.degree == 1i64) { pass t; }
+    CurveAt:p = raw at_scaled(c, t);
+    pass (raw clamp64(t + (raw clamp64(raw mul_div_round(raw rescaled(len, c.up), T_ONE, raw length_of(p.dx, p.dy)), 0i64, T_ONE)), 0i64, T_ONE));
+};
+
+// The parameter between t0 and t1 up to which the curve is `len` long from t0 on, to within `off`. It is `whole` long up to t1. `guess` is where to begin, when it lies between them.
+pub func:parameter_at_length = int64(Curve:c, int64:t0, int64:t1, int64:whole, int64:len, int64:guess, int64:off) pure never fails {
     if ((len <= 0i64) || (whole <= 0i64)) { pass t0; }
     if (len >= whole) { pass t1; }
     int64:t = t0 + (raw mul_div_round(t1 - t0, len, whole));
     if (c.degree == 1i64) { pass t; }
+    if ((guess > t0) && (guess < t1)) { t = guess; }
+    int64:near = raw max64(raw rescaled(raw clamp64(off, 0i64, 1i64 << 28i64), c.up), 1i64);
     int64:want = raw rescaled(len, c.up);
     int64:low = t0;
     int64:high = t1;
     int64:i = 0i64;
     while ((i < 12i64) && (high - low > 1i64)) decreases (12i64 - i) {
-        int64:off = (raw smooth_length(c, t0, t)) - want;
-        if (off > 0i64) { high = t; } else { low = t; }
-        if ((raw abs64(off)) <= 1i64) { pass t; }
+        int64:beyond = (raw smooth_length(c, t0, t)) - want;
+        if (beyond > 0i64) { high = t; } else { low = t; }
+        if ((raw abs64(beyond)) <= near) { pass t; }
         CurveAt:p = raw at_scaled(c, t);
-        int64:next = t - (raw mul_div_round(off, T_ONE, raw length_of(p.dx, p.dy)));
+        int64:next = t - (raw mul_div_round(beyond, T_ONE, raw length_of(p.dx, p.dy)));
         // Newton's step, unless it leaves what is known to contain it
         if ((next <= low) || (next >= high)) { next = (low + high) >> 1i64; }
         if (next == t) { pass t; }

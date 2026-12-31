@@ -24,7 +24,7 @@ pub struct:XmlNode = {
 };
 
 #[derive(Copy)]
-pub struct:XmlAttr = { int64:name; int64:from; int64:to; };     // ATTR_*, and the value text[from...to]
+pub struct:XmlAttr = { int64:name; int64:from; int64:to; };     // ATTR_*, or for any other name without a prefix -1 times where it is in the text, and the value text[from...to]
 
 #[derive(Copy)]
 enum:Space = { Svg; Xlink; Xml; Include; Other; };
@@ -58,7 +58,7 @@ pub struct:XmlTree = {
 };
 
 pub func:xml_tree = XmlTree() never fails {
-    pass XmlTree{ nodes: raw list_init::<XmlNode>(64i64), attrs: raw list_init::<XmlAttr>(256i64), spaces: raw list_init::<NameSpace>(16i64),
+    pass XmlTree{ nodes: raw list_init::<XmlNode>(24i64), attrs: raw list_init::<XmlAttr>(64i64), spaces: raw list_init::<NameSpace>(16i64),
                   open: raw list_init::<OpenTag>(16i64), raw_attrs: raw list_init::<RawAttr>(32i64), space_count: 0i64, open_count: 0i64, raw_count: 0i64,
                   start: 0i64, status: SVG_FINE };
 };
@@ -351,7 +351,7 @@ func:meaning = int64(fixed uint8[]:b, XmlTree->:x, RawAttr:a) never fails {
     pass 0i64;
 };
 
-// Checks the attributes of an element, and keeps those that mean something when `keep` is true.
+// Checks the attributes of an element. With `keep`, those that mean something are kept, and those without a prefix, which style sheets can ask for.
 func:take_attributes = NIL(fixed uint8[]:b, XmlTree->:x, bool:keep) never fails {
     int64:other = -1i64;        // an xlink:href, which counts when there is no href
     bool:href = false;
@@ -378,6 +378,7 @@ func:take_attributes = NIL(fixed uint8[]:b, XmlTree->:x, bool:keep) never fails 
             if (name == ATTR_HREF) { href = true; }
             if (name < 0i64) { other = i; }
             if (name > 0i64) { drop list_push(@x.attrs, XmlAttr{ name: name, from: a.from, to: a.end_at }); }
+            else if ((a.colon < 0i64) && (!(raw text_is(b, a.at, a.to, "xmlns")))) { drop list_push(@x.attrs, XmlAttr{ name: 0i64 - a.at, from: a.from, to: a.end_at }); }
         }
         i = i + 1i64;
     }
@@ -453,7 +454,7 @@ func:open_tag = int64(uint8[]:b, XmlTree->:x, int64:at, SvgBudget:budget, int64:
     OpenTag:p = OpenTag{ from: 0i64, to: 0i64, node: -1i64, last: -1i64, spaces: 0i64, says: false };
     if (inside) { p = x.open[x.open_count - 1i64]; }
     int64:tag = is (w.kind == Space.Svg) : raw tag_named(b, local, to) : 0i64;
-    // Unknown elements of SVG are kept, but not what is in them
+    // Unknown elements of SVG are kept with all that is in them, because a use can show it
     bool:keep = ((w.kind == Space.Svg) && ((!inside) || (p.node >= 0i64)));
     int64:first = x.attrs.count;
     drop take_attributes(b, x, keep);
@@ -469,7 +470,7 @@ func:open_tag = int64(uint8[]:b, XmlTree->:x, int64:at, SvgBudget:budget, int64:
     if (empty) {
         x.space_count = spaces;
     } else {
-        OpenTag:o = OpenTag{ from: at, to: to, node: is (tag > 0i64) : node : -1i64, last: -1i64, spaces: spaces, says: raw says_text(tag, p.says) };
+        OpenTag:o = OpenTag{ from: at, to: to, node: node, last: -1i64, spaces: spaces, says: raw says_text(tag, p.says) };
         if (x.open_count < x.open.count) { x.open[x.open_count] = o; } else { drop list_push(@x.open, o); }
         x.open_count = x.open_count + 1i64;
     }

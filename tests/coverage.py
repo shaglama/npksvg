@@ -30,22 +30,22 @@ def flattened(contours: list[np.ndarray], scale: float, tolerance: float = 0.02)
     return np.concatenate(edges) * scale if edges else np.zeros((0, 4))
 
 
-def coverage(edges: np.ndarray, width: int, height: int, even_odd: bool = False) -> np.ndarray:
+def coverage(edges: np.ndarray, width: int, height: int, even_odd: bool = False, lines: int = LINES) -> np.ndarray:
     """The covered part of each pixel, from 0 to 1"""
     x0, y0, x1, y1 = edges.T
     down = y1 > y0
     winding = np.where(down, 1, -1)
     x0, y0, x1, y1 = np.where(down, x0, x1), np.where(down, y0, y1), np.where(down, x1, x0), np.where(down, y1, y0)
     # The lines whose middle an edge crosses
-    first = np.clip(np.ceil(y0 * LINES - 0.5), 0, height * LINES).astype(int)
-    last = np.clip(np.ceil(y1 * LINES - 0.5), 0, height * LINES).astype(int)
+    first = np.clip(np.ceil(y0 * lines - 0.5), 0, height * lines).astype(int)
+    last = np.clip(np.ceil(y1 * lines - 0.5), 0, height * lines).astype(int)
     n = np.maximum(last - first, 0)
     if not n.sum():
         return np.zeros((height, width))
     of = np.repeat(np.arange(len(n)), n)
     line = first[of] + np.arange(len(of)) - np.repeat(np.cumsum(n) - n, n)
     slope = (x1 - x0) / np.where(y1 > y0, y1 - y0, 1)
-    x = np.clip(x0[of] + ((line + 0.5) / LINES - y0[of]) * slope[of], 0, width)
+    x = np.clip(x0[of] + ((line + 0.5) / lines - y0[of]) * slope[of], 0, width)
     order = np.lexsort((x, line))
     line, x, w = line[order], x[order], winding[of][order]
     total = np.cumsum(w)
@@ -58,14 +58,24 @@ def coverage(edges: np.ndarray, width: int, height: int, even_odd: bool = False)
     # From x on everything is covered, or no longer
     cell = np.minimum(x.astype(int), width)
     part = x - cell
-    rows = line // LINES * (width + 2)
+    rows = line // lines * (width + 2)
     change = np.bincount(rows + cell, sign * (1 - part), height * (width + 2)) + np.bincount(rows + cell + 1, sign * part, height * (width + 2))
-    return np.cumsum(change.reshape(height, width + 2), axis=1)[:, :width] / LINES
+    return np.cumsum(change.reshape(height, width + 2), axis=1)[:, :width] / lines
 
 
 def resvg(drawing: str, width: int, height: int, finer: int = 4, **more) -> np.ndarray:
     """What resvg makes of it, as red, green, blue (multiplied by alpha) and alpha from 0 to 1. It is drawn `finer` times as large and made smaller again"""
-    data = resvg_py.svg_to_bytes(svg_string=drawing, width=width * finer, height=height * finer, skip_system_fonts=True, **more)
-    image = np.asarray(Image.open(io.BytesIO(bytes(data))).convert("RGBA"), dtype=np.float64) / 255
+    data = resvg_py.svg_to_bytes(svg_string=drawing, width=width * finer, height=height * finer, skip_system_fonts=True, dpi=96.0, **more)
+    return smaller(pixels_of(bytes(data)), finer)
+
+
+def pixels_of(file: bytes) -> np.ndarray:
+    image = np.array(Image.open(io.BytesIO(file)).convert("RGBA"), dtype=np.float64) / 255
     image[..., :3] *= image[..., 3:]
-    return image.reshape(height, finer, width, finer, 4).mean(axis=(1, 3))
+    return image
+
+
+def smaller(image: np.ndarray, times: int) -> np.ndarray:
+    """The mean of each square of times x times pixels"""
+    h, w = image.shape[0] // times, image.shape[1] // times
+    return image[:h * times, :w * times].reshape(h, times, w, times, -1).mean(axis=(1, 3))

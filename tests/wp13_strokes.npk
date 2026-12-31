@@ -109,7 +109,7 @@ pub func:proof_curves = int32() never fails {
     discard(raw direction_at(v, t, p, true));
     discard(raw with_curve(EMPTY_BOX, v));
     discard(raw length_step(v, t, raw veil_any(9i64)));
-    discard(raw parameter_at_length(v, 0i64, t, raw any_point(), raw any_point()));
+    discard(raw parameter_at_length(v, 0i64, t, raw any_point(), raw any_point(), raw further(v, t, raw any_point()), raw veil_any(1i64)));
     pass 0i32;
 };
 

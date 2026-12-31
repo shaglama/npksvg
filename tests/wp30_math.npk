@@ -31,6 +31,7 @@ func:numbers = NIL(Out->:o, int64:what, fixed uint8[]:b, int64:from, int64:to) n
                 drop put64(o, r.sin);
                 drop put64(o, r.cos);
             },
+            (11i64) { drop put64(o, raw divided((x => int128) * (y => int128), z)); },
             (*)    { drop put64(o, raw abs64(x)); drop put64(o, raw min64(x, y)); drop put64(o, raw max64(x, y)); }
         }
         at = at + 24i64;

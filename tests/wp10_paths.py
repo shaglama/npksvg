@@ -498,7 +498,7 @@ TABLE = {"#abc": 0xFFAABBCC, "#ABCD": 0xDDAABBCC, "#012345": 0xFF012345, "#01234
          "rgb(1,2 3)": None, "rgb(1 2 3 0.5)": None, "rgb(1,2,3/0.5)": None, "rgb(1/2/3)": None, "rgb 1,2,3": None, "rgb(1,2,3": None, "rgb(1,2,3)x": None, "rgb(a,b,c)": None, "rgb()": None,
          "hsl(0,100%,50%)": 0xFFFF0000, "hsl(120,100%,50%)": 0xFF00FF00, "hsl(240 100% 50%)": 0xFF0000FF, "hsl(120,100%,25%)": 0xFF008000, "hsl(-120,100%,50%)": 0xFF0000FF, "hsl(480deg 100% 50%)": 0xFF00FF00,
          "hsl(0.5turn 100% 50%)": 0xFF00FFFF, "hsl(200grad 100% 50%)": 0xFF00FFFF, "hsla(0,0%,50%,0.5)": 0x80808080, "hsl(0 0% 100% / 25%)": 0x40FFFFFF, "hsl(30,100%,50%)": 0xFFFF8000, "hsl(10%,1%,1%)": None,
-         "hsl(3.14159265rad 100% 50%)": 0xFF00FFFF, "#123456 icc-color(foo, 0.1, 0.2)": 0xFF123456, "red icc-color(foo, 0.1)": 0xFFFF0000, "red blue": None, "": None, "color(srgb 1 0 0)": None, "lab(1 2 3)": None,
+         "hsl(3.14159265rad 100% 50%)": 0xFF00FFFF, "#123456 icc-color(foo, 0.1, 0.2)": None, "rgb(1,50%,3)": None, "rgb(1 50% 3)": 0xFF018003, "red blue": None, "": None, "color(srgb 1 0 0)": None, "lab(1 2 3)": None,
          "oklch(0.5 0.1 20)": None, "color-mix(in srgb, red, blue)": None, "CanvasText": None, "reddish": None, "  red  ": 0xFFFF0000, "none": None, "rgb(1.4,1.5,1.6)": 0xFF010202}
 assert plain(list(TABLE)) == list(TABLE.values()), [(k, v, w) for (k, v), w in zip(TABLE.items(), plain(list(TABLE))) if v != w]
 some = [(rng.uniform(-400, 800), rng.uniform(0, 100), rng.uniform(0, 100)) for _ in range(20000)]

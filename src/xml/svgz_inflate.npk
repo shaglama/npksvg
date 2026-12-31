@@ -8,7 +8,7 @@ use "../geom/fixed_math.npk".*;
 // The texts of a document and of those in it, one behind the other. Each text is a copy: it may be changed.
 pub struct:TextStore = { buffer:bytes; int64:used; };
 
-pub func:text_store = TextStore() never fails { pass TextStore{ bytes: buffer_new(65536i64), used: 0i64 }; };
+pub func:text_store = TextStore() never fails { pass TextStore{ bytes: buffer_new(1024i64), used: 0i64 }; };
 
 pub func:make_room = NIL(TextStore->:t, int64:n) never fails {
     if (n > t.bytes.len - t.used) {

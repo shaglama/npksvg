@@ -1,6 +1,6 @@
 mod:css_rules;
 
-// Style sheets: declarations, the selectors that are supported, and which rules an element matches. A selector is a row of compounds like rect.a.b#c with spaces
+// Style sheets: declarations, the selectors that are supported, and which rules an element matches. A selector is a row of compounds like rect.a.b#c[data-d="e"] with spaces
 // or > between them. One that has anything else matches nothing.
 use "../contracts/svg_types.npk".*;
 use "../geom/fixed_math.npk".*;
@@ -17,10 +17,19 @@ struct:Compound = {
     Span:id;                // empty for none
     int64:class_from;
     int64:class_count;
+    int64:test_from;        // [attribute] and the like
+    int64:test_count;
     bool:child;             // the compound before it has to match the parent, and not only something around it
 };
 fixed int64:ALL_TAGS = -1i64;
 fixed int64:NO_TAG = -2i64;
+
+// What [name], [name=value], [name~=value], [name|=value], [name^=value], [name$=value] and [name*=value] ask for.
+#[derive(Copy)]
+enum:AttrTest = { Exists; Is; Word; Dash; Begins; Ends; Contains; };
+
+#[derive(Copy)]
+struct:AttrSelector = { int64:code; Span:name; AttrTest:how; Span:value; bool:fold; };    // code is ATTR_* or 0. With `fold` small and capital letters are the same
 
 #[derive(Copy)]
 struct:CssRule = {
@@ -38,6 +47,7 @@ pub struct:StyleSheet = {
     List<CssDecl>:decls;
     List<Compound>:compounds;
     List<Span>:classes;
+    List<AttrSelector>:tests;
     List<CssRule>:rules;
     List<Keyed>:keys;       // of the rules from rule_from on, in order
     List<Keyed>:spare;
@@ -53,7 +63,8 @@ pub struct:StyleSheet = {
 };
 
 pub func:style_sheet = StyleSheet(SvgBudget:b) never fails {
-    pass StyleSheet{ decls: raw list_init::<CssDecl>(32i64), compounds: raw list_init::<Compound>(8i64), classes: raw list_init::<Span>(8i64), rules: raw list_init::<CssRule>(8i64),
+    pass StyleSheet{ decls: raw list_init::<CssDecl>(32i64), compounds: raw list_init::<Compound>(8i64), classes: raw list_init::<Span>(8i64), tests: raw list_init::<AttrSelector>(4i64),
+                     rules: raw list_init::<CssRule>(8i64),
                      keys: raw list_init::<Keyed>(8i64), spare: raw list_init::<Keyed>(8i64), rule_from: 0i64, matched: raw list_init::<int64>(16i64),
                      path: raw list_init::<int64>(16i64), path_count: 0i64, here: raw list_init::<bool>(16i64), ops: b.max_style_ops, max_rules: b.max_style_rules, full: false, own_variables: false };
 };
@@ -199,7 +210,7 @@ pub func:parse_inline_style_decls = NIL(uint8[]:b, int64:from, int64:to, StyleSh
 func:name_hash = int64(fixed uint8[]:b, int64:from, int64:to) never fails {
     int64:h = 0i64;
     int64:i = from;
-    while (i < to) decreases (to - i) { h = ((h * 16777619i64) + (b[i] => int64) + 1i64) & 1099511627775i64; i = i + 1i64; }
+    while (i < to) decreases (to - i) { h = ((h * 4194301i64) + (b[i] => int64) + 1i64) & 1099511627775i64; i = i + 1i64; }
     pass h;
 };
 fixed int64:KEY_TAG = 1099511627776i64;
@@ -210,6 +221,83 @@ func:key_of = int64(fixed uint8[]:b, StyleSheet->:s, Compound:c) never fails {
     if (c.id.from < c.id.to) { pass KEY_ID + (raw name_hash(b, c.id.from, c.id.to)); }
     if (c.class_count > 0i64) { pass KEY_CLASS + (raw name_hash(b, s.classes[c.class_from].from, s.classes[c.class_from].to)); }
     pass (is (c.tag == ALL_TAGS) : 0i64 : KEY_TAG + c.tag);
+};
+
+func:past_word = int64(fixed uint8[]:b, int64:from, int64:to) never fails {
+    int64:i = from;
+    while (i < to) decreases (to - i) {
+        if (raw is_space(b[i])) { break; }
+        i = i + 1i64;
+    }
+    pass i;
+};
+
+func:past_space = int64(fixed uint8[]:b, int64:from, int64:to) never fails {
+    int64:i = from;
+    while (i < to) decreases (to - i) {
+        if (!(raw is_space(b[i]))) { break; }
+        i = i + 1i64;
+    }
+    pass i;
+};
+
+// What is between [ and ], from the character behind [ on. It goes into s.tests, and what is behind ] comes back, or 0 when it is wrong.
+func:attribute_test = int64(fixed uint8[]:b, int64:from, int64:to, StyleSheet->:s) never fails {
+    int64:i = raw past_space(b, from, to);
+    int64:n = raw past_name(b, i, to);
+    if (n == i) { pass 0i64; }
+    AttrSelector:a = AttrSelector{ code: raw attribute_named(b, i, n, false), name: Span{ from: i, to: n }, how: AttrTest.Exists, value: Span{ from: n, to: n }, fold: false };
+    i = raw past_space(b, n, to);
+    if (i >= to) { pass 0i64; }
+    if (b[i] != 93u8) {
+        pick (b[i]) {
+            (61u8)  { a.how = AttrTest.Is; },
+            (126u8) { a.how = AttrTest.Word; },
+            (124u8) { a.how = AttrTest.Dash; },
+            (94u8)  { a.how = AttrTest.Begins; },
+            (36u8)  { a.how = AttrTest.Ends; },
+            (42u8)  { a.how = AttrTest.Contains; },
+            (*)     { pass 0i64; }
+        }
+        if (a.how != AttrTest.Is) {
+            i = i + 1i64;
+            if (i >= to) { pass 0i64; }
+            if (b[i] != 61u8) { pass 0i64; }
+        }
+        i = raw past_space(b, i + 1i64, to);
+        if (i >= to) { pass 0i64; }
+        uint8:quote = b[i];
+        if ((quote == 34u8) || (quote == 39u8)) {
+            i = i + 1i64;
+            n = i;
+            while (n < to) decreases (to - n) {
+                // What is written with a backslash isn't read
+                if (b[n] == 92u8) { pass 0i64; }
+                if (b[n] == quote) { break; }
+                n = n + 1i64;
+            }
+            if (n >= to) { pass 0i64; }
+            a.value = Span{ from: i, to: n };
+            i = raw past_space(b, n + 1i64, to);
+        } else {
+            n = raw past_name(b, i, to);
+            if (n == i) { pass 0i64; }
+            a.value = Span{ from: i, to: n };
+            i = raw past_space(b, n, to);
+        }
+        if (i >= to) { pass 0i64; }
+        if (b[i] != 93u8) {
+            // i for letters of any size, s for exact ones
+            uint8:c = b[i] | 32u8;
+            if ((c != 105u8) && (c != 115u8)) { pass 0i64; }
+            a.fold = (c == 105u8);
+            i = raw past_space(b, i + 1i64, to);
+            if (i >= to) { pass 0i64; }
+            if (b[i] != 93u8) { pass 0i64; }
+        }
+    }
+    drop list_push(@s.tests, a);
+    pass i + 1i64;
 };
 
 // The complex selector b[from...to], whose rule has the declarations from decls on. Nothing when it has something that isn't supported.
@@ -224,7 +312,7 @@ func:selector = NIL(fixed uint8[]:b, int64:from, int64:to, StyleSheet->:s, int64
     if (i >= t.to) { pass NIL; }
     while (i < t.to) decreases (t.to - i) {
         int64:begin = i;
-        Compound:c = Compound{ tag: ALL_TAGS, id: Span{ from: 0i64, to: 0i64 }, class_from: s.classes.count, class_count: 0i64, child: child };
+        Compound:c = Compound{ tag: ALL_TAGS, id: Span{ from: 0i64, to: 0i64 }, class_from: s.classes.count, class_count: 0i64, test_from: s.tests.count, test_count: 0i64, child: child };
         if (b[i] == 42u8) { i = i + 1i64; }
         else {
             int64:n = raw past_name(b, i, t.to);
@@ -237,6 +325,14 @@ func:selector = NIL(fixed uint8[]:b, int64:from, int64:to, StyleSheet->:s, int64
         }
         while (i < t.to) decreases (t.to - i) {
             uint8:k = b[i];
+            if (k == 91u8) {
+                int64:next = raw attribute_test(b, i + 1i64, t.to, s);
+                if (next <= i) { pass NIL; }
+                c.test_count = c.test_count + 1i64;
+                classes = classes + 1i64;
+                i = next;
+                continue;
+            }
             if ((k != 46u8) && (k != 35u8)) { break; }
             int64:n = raw past_name(b, i + 1i64, t.to);
             if (n == i + 1i64) { pass NIL; }
@@ -259,20 +355,12 @@ func:selector = NIL(fixed uint8[]:b, int64:from, int64:to, StyleSheet->:s, int64
         if (i == begin) { pass NIL; }
         drop list_push(@s.compounds, c);
         // What is between this compound and the next
-        int64:gap = i;
-        while (gap < t.to) decreases (t.to - gap) {
-            if (!(raw is_space(b[gap]))) { break; }
-            gap = gap + 1i64;
-        }
+        int64:gap = raw past_space(b, i, t.to);
         child = false;
         if (gap < t.to) {
             if (b[gap] == 62u8) {
                 child = true;
-                gap = gap + 1i64;
-                while (gap < t.to) decreases (t.to - gap) {
-                    if (!(raw is_space(b[gap]))) { break; }
-                    gap = gap + 1i64;
-                }
+                gap = raw past_space(b, gap + 1i64, t.to);
                 if (gap >= t.to) { pass NIL; }
             }
             else if (gap == i) { pass NIL; }
@@ -373,13 +461,80 @@ pub func:index_rules = NIL(StyleSheet->:s) never fails {
 func:has_class = bool(fixed uint8[]:b, int64:from, int64:to, Span:name) never fails {
     int64:i = from;
     while (i < to) decreases (to - i) {
-        int64:stop = i;
-        while (stop < to) decreases (to - stop) {
-            if (raw is_space(b[stop])) { break; }
-            stop = stop + 1i64;
-        }
+        int64:stop = raw past_word(b, i, to);
         if (stop - i == name.to - name.from) { if (raw same_text(b, i, name.from, stop - i)) { pass true; } }
         i = stop + 1i64;
+    }
+    pass false;
+};
+
+func:small_letter = uint8(uint8:c) pure never fails { pass (is ((c >= 65u8) && (c <= 90u8)) : c + 32u8 : c); };
+
+func:same_letters = bool(fixed uint8[]:b, int64:p, int64:q, int64:len, bool:fold) never fails {
+    if (!fold) { pass (raw same_text(b, p, q, len)); }
+    if ((p < 0i64) || (q < 0i64) || (len > b.len - p) || (len > b.len - q)) { pass false; }
+    int64:i = 0i64;
+    while (i < len) decreases (len - i) {
+        if ((raw small_letter(b[p + i])) != (raw small_letter(b[q + i]))) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+// Whether the value b[from...to] of an attribute is what the selector asks for.
+func:value_fits = bool(fixed uint8[]:b, AttrSelector:a, int64:from, int64:to) never fails {
+    int64:n = a.value.to - a.value.from;
+    int64:len = to - from;
+    if (a.how == AttrTest.Exists) { pass true; }
+    if (a.how == AttrTest.Is) { pass ((len == n) && (raw same_letters(b, from, a.value.from, n, a.fold))); }
+    if (n > len) { pass false; }
+    if (a.how == AttrTest.Dash) {
+        if (!(raw same_letters(b, from, a.value.from, n, a.fold))) { pass false; }
+        pass (is (len == n) : true : b[from + n] == 45u8);
+    }
+    // For no text at all nothing begins, ends or goes on
+    if (n == 0i64) { pass false; }
+    if (a.how == AttrTest.Begins) { pass (raw same_letters(b, from, a.value.from, n, a.fold)); }
+    if (a.how == AttrTest.Ends) { pass (raw same_letters(b, to - n, a.value.from, n, a.fold)); }
+    int64:i = from;
+    while (i <= to - n) decreases (to - i) {
+        if (raw same_letters(b, i, a.value.from, n, a.fold)) {
+            if (a.how == AttrTest.Contains) { pass true; }
+            // A word has spaces or the ends around it, and none inside
+            bool:alone = ((raw past_word(b, a.value.from, a.value.to)) == a.value.to);
+            if (alone && (i > from)) { alone = raw is_space(b[i - 1i64]); }
+            if (alone && (i + n < to)) { alone = raw is_space(b[i + n]); }
+            if (alone) { pass true; }
+        }
+        i = i + 1i64;
+    }
+    pass false;
+};
+
+func:attribute_fits = bool(fixed uint8[]:b, XmlTree->:x, StyleSheet->:s, AttrSelector:a, int64:node) never fails {
+    int64:first = x.nodes[node].attrs;
+    int64:count = x.nodes[node].attr_count;
+    int64:len = a.name.to - a.name.from;
+    if (!(raw spend(s, 1i64 + (count >> 2i64)))) { pass false; }
+    int64:i = first;
+    while (i < first + count) decreases (first + count - i) {
+        int64:name = x.attrs[i].name;
+        bool:it = (name == a.code);
+        if (name < 0i64) {
+            // One that means nothing here: its name is where it was written
+            int64:at = 0i64 - name;
+            it = raw same_text(b, at, a.name.from, len);
+            if (it && (at + len < b.len)) { it = ((b[at + len] == 61u8) || (raw is_space(b[at + len]))); }
+        }
+        if (it) {
+            int64:from = x.attrs[i].from;
+            int64:to = x.attrs[i].to;
+            int64:cost = (to - from) >> 4i64;
+            if ((a.how == AttrTest.Contains) || (a.how == AttrTest.Word)) { cost = cost * (1i64 + ((a.value.to - a.value.from) >> 4i64)); }
+            if (!(raw spend(s, cost))) { pass false; }
+            pass (raw value_fits(b, a, from, to));
+        }
+        i = i + 1i64;
     }
     pass false;
 };
@@ -405,6 +560,11 @@ func:matches = bool(fixed uint8[]:b, XmlTree->:x, StyleSheet->:s, Compound:c, in
             if (!(raw has_class(b, from, to, s.classes[c.class_from + k]))) { pass false; }
             k = k + 1i64;
         }
+    }
+    int64:k = 0i64;
+    while (k < c.test_count) decreases (c.test_count - k) {
+        if (!(raw attribute_fits(b, x, s, s.tests[c.test_from + k], node))) { pass false; }
+        k = k + 1i64;
     }
     pass true;
 };
@@ -481,11 +641,7 @@ pub func:match_element = NIL(fixed uint8[]:b, XmlTree->:x, StyleSheet->:s, int64
         int64:i = x.attrs[a].from;
         int64:to = x.attrs[a].to;
         while (i < to) decreases (to - i) {
-            int64:stop = i;
-            while (stop < to) decreases (to - stop) {
-                if (raw is_space(b[stop])) { break; }
-                stop = stop + 1i64;
-            }
+            int64:stop = raw past_word(b, i, to);
             if (stop > i) {
                 if (!(raw spend(s, 1i64))) { pass NIL; }
                 drop collect(b, x, s, KEY_CLASS + (raw name_hash(b, i, stop)), first);

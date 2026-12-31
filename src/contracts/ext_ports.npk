@@ -2,6 +2,9 @@ mod:ext_ports;
 
 // The only file that knows other repositories: npkcompress and npkimg, which have to be checked out next to this one.
 use "../../../npkcompress/src/api/npkcompress_api.npk".*;
+use "../../../npkimg/src/api/npkimg_api.npk".{probe_image, ImgHeaderInfo, ImgFormat, ImgStatus};
+use "../../../npkimg/src/color/srgb_lut.npk".{SRGB8_TO_LINEAR_Q16, linear_q16_to_srgb8};
+use "./compiled_ir.npk".{SvgImageKind};
 use "./svg_types.npk".*;
 
 // How long a gzip stream says that its text is, or -1 when it is too short to be one.
@@ -23,4 +26,57 @@ pub func:unpack_gzip = SvgError(fixed uint8[]:src, uint8[]:dst) never fails {
     if (r.err == CmpStatus.ErrCompressionBombDetected) { pass SvgError.CompressionBomb; }
     if ((r.status != StepStatus.StreamDone) || (r.total_out != dst.len) || (r.total_in != src.len)) { pass SvgError.BadCompression; }
     pass SvgError.None;
+};
+
+#[derive(Copy)]
+pub struct:PictureSize = { bool:ok; SvgImageKind:kind; int64:w; int64:h; };
+
+// The kind and size of a picture, from its first bytes.
+pub func:picture_size = PictureSize(fixed uint8[]:file) never fails {
+    PictureSize:none = PictureSize{ ok: false, kind: SvgImageKind.Png, w: 0i64, h: 0i64 };
+    ImgHeaderInfo:i = raw probe_image(file);
+    if ((i.status != ImgStatus.Ok) || (i.width <= 0i32) || (i.height <= 0i32)) { pass none; }
+    PictureSize:p = PictureSize{ ok: true, kind: SvgImageKind.Png, w: i.width => int64, h: i.height => int64 };
+    if (i.format == ImgFormat.Png) { pass p; }
+    if (i.format == ImgFormat.Jpeg) { p.kind = SvgImageKind.Jpeg; pass p; }
+    if (i.format == ImgFormat.Webp) { p.kind = SvgImageKind.Webp; pass p; }
+    if (i.format == ImgFormat.Gif) { p.kind = SvgImageKind.Gif; pass p; }
+    pass none;
+};
+
+// XXH64 of words from `from` on, as the bytes that they are in a file.
+pub func:key_of_words = uint64(fixed uint32[]:w, int64:from) never fails {
+    Xxh64State:s = raw xxh64_init(0u64);
+    buffer:part = buffer_new(1024i64);
+    int64:n = 0i64;
+    int64:i = from;
+    while (i < w.len) decreases (w.len - i) {
+        uint32:v = w[i];
+        part[n] = (v & 255u32) =>! uint8;
+        part[n + 1i64] = ((v >> 8u32) & 255u32) =>! uint8;
+        part[n + 2i64] = ((v >> 16u32) & 255u32) =>! uint8;
+        part[n + 3i64] = (v >> 24u32) =>! uint8;
+        n = n + 4i64;
+        i = i + 1i64;
+        if ((n == 1024i64) || (i == w.len)) {
+            drop xxh64_update(@s, part[0i64...n]);
+            n = 0i64;
+        }
+    }
+    pass (raw xxh64_digest(@s));
+};
+
+// The colour i / n of the way from p to q, both 0xAARRGGBB, where the light changes evenly.
+pub func:mixed_in_light = uint32(uint32:p, uint32:q, int64:i, int64:n) never fails {
+    if ((i < 0i64) || (n <= 0i64) || (i > n)) { pass p; }
+    int64:out = ((((p >> 24u32) => int64) * (n - i)) + (((q >> 24u32) => int64) * i) + (n / 2i64)) / n;
+    int64[3]:shifts = [16i64, 8i64, 0i64];
+    int64:k = 0i64;
+    while (k < 3i64) decreases (3i64 - k) {
+        int64:u = SRGB8_TO_LINEAR_Q16[((p => int64) >> shifts[k]) & 255i64] => int64;
+        int64:v = SRGB8_TO_LINEAR_Q16[((q => int64) >> shifts[k]) & 255i64] => int64;
+        out = (out << 8i64) | ((raw linear_q16_to_srgb8((((u * (n - i)) + (v * i)) / n) =>! uint32)) => int64);
+        k = k + 1i64;
+    }
+    pass (out & 4294967295i64) =>! uint32;
 };

@@ -30,7 +30,7 @@ pub struct:StrokeStyle = {
     LineJoin:join;
     int64:miter;                // with 16 fractional bits
     int64:dash_offset;
-    int64:path_length;          // how long the whole path is said to be, or 0
+    int64:path_length;          // how long the whole path is said to be, or -1. With 0 every dash that has a length is endless
     int64:tolerance;
 };
 
@@ -52,6 +52,10 @@ struct:Pen = {
     int64:start_x; int64:start_y;
     Point:start_way;
     int64:rx; int64:ry;         // the end of the right border
+    int64:from;                 // where the left one begins
+    int64:to_left;              // the largest sines of what it turned to each side, and where the curves of the line are: they tell whether anything is left open in a closed one
+    int64:to_right;
+    Box:box;
     // The dash in which a closed shape begins is drawn last, so that it goes on from the one that ends there
     bool:hold;                  // nothing is drawn until it is over
     bool:once;                  // only it is drawn,
@@ -159,6 +163,7 @@ func:arc = NIL(Pen->:p, int64[]:out, bool:left, int64:cx, int64:cy, Point:from, 
 };
 
 fixed int64:STRAIGHT = 1024i64;         // the sine of a corner that is none
+fixed int64:ONE_WAY = 1048576i64;       // and of one that can't be seen, less than a tenth of a degree
 
 // Turns the pen to a direction. If it is in the middle of a line, that is a corner.
 func:turn = NIL(Pen->:p, int64[]:out, Point:d, LineJoin:join) never fails {
@@ -170,6 +175,10 @@ func:turn = NIL(Pen->:p, int64[]:out, Point:d, LineJoin:join) never fails {
         p.start_x = p.x;
         p.start_y = p.y;
         p.start_way = d;
+        p.from = p.front;
+        p.to_left = 0i64;
+        p.to_right = 0i64;
+        p.box = Box{ x0: p.x, y0: p.y, x1: p.x, y1: p.y };
         drop front_point(p, out, CMD_MOVE, p.x + nx, p.y + ny);
         p.rx = p.x - nx;
         p.ry = p.y - ny;
@@ -180,6 +189,8 @@ func:turn = NIL(Pen->:p, int64[]:out, Point:d, LineJoin:join) never fails {
     int64:sine = raw cross(w, d);
     int64:cosine = raw dot(w, d);
     p.way = d;
+    p.to_left = raw max64(p.to_left, is (cosine < 0i64 - COS_30) : Q30 : sine);
+    p.to_right = raw max64(p.to_right, is (cosine < 0i64 - COS_30) : Q30 : 0i64 - sine);
     if (((raw abs64(sine)) < STRAIGHT) && (cosine > 0i64)) {
         drop front_point(p, out, CMD_LINE, p.x + nx, p.y + ny);
         drop back_line(p, out, p.x - nx, p.y - ny);
@@ -271,7 +282,15 @@ func:lift = NIL(Pen->:p, int64[]:out, bool:closed) never fails {
         p.down = true;
         drop turn(p, out, p.start_way, p.join);
         p.down = false;
-        drop front_close(p, out);
+        // A shape that turns one way only and is no wider or no higher than the line covers all that is in it: a point there has the line on both sides, and one of the two is near. Then the
+        // inner border, which would be turned inside out, has nothing to leave open
+        bool:covered = (((raw min64(p.to_left, p.to_right)) <= ONE_WAY) && ((raw min64(p.box.x1 - p.box.x0, p.box.y1 - p.box.y0)) <= 2i64 * p.half));
+        if (covered && (p.to_right > p.to_left)) {
+            p.back = out.len;
+            drop front_close(p, out);
+            pass NIL;
+        }
+        if (covered) { p.front = p.from; } else { drop front_close(p, out); }
         drop front_point(p, out, CMD_MOVE, p.rx, p.ry);
         drop join_borders(p, out);
         drop front_close(p, out);
@@ -296,7 +315,7 @@ func:border = Border(int64:ax, int64:ay, Point:u, int64:bx, int64:by, Point:v) p
     if ((raw abs64(sine)) < STRAIGHT) { pass Border{ ok: true, curved: false, hx: (ax + bx) >> 1i64, hy: (ay + by) >> 1i64 }; }
     // The handle is where both tangents meet
     int128:n = (((bx - ax) => int128) * (v.y => int128)) - (((by - ay) => int128) * (v.x => int128));
-    int64:along = raw narrowed(n / (sine => int128));
+    int64:along = raw divided(n, sine);
     // On a curve that turns one way it is between the ends, ahead of the first and behind the second, or for the inner border of a narrow bend the other way round
     Border:far = Border{ ok: false, curved: false, hx: ax, hy: ay };
     if ((raw abs64(along)) > (raw abs64(bx - ax)) + (raw abs64(by - ay))) { pass far; }
@@ -347,6 +366,7 @@ func:draw = NIL(Pen->:p, int64[]:out, Curve:c, int64:t0, int64:t1, LineJoin:join
     p.x = a.x;
     p.y = a.y;
     drop turn(p, out, u, join);
+    if ((t0 == 0i64) && (t1 == T_ONE)) { p.box = raw with_curve(p.box, c); }
     if (c.degree == 1i64) {
         CurveAt:b = raw curve_at(c, t1);
         int64:nx = raw times(p.half, 0i64 - u.y);
@@ -421,6 +441,8 @@ func:draw = NIL(Pen->:p, int64[]:out, Curve:c, int64:t0, int64:t1, LineJoin:join
                 p.x = b.x;
                 p.y = b.y;
                 p.way = v;
+                p.to_left = raw max64(p.to_left, to_left);
+                p.to_right = raw max64(p.to_right, to_right);
             }
             t = t + step;
             step = step * 2i64;
@@ -453,7 +475,12 @@ func:command_curve = Curve(fixed int64[]:path, int64:i, int64:x, int64:y, int64:
             (*) { }
         }
     }
-    pass (raw curve_of(x, y, c));
+    Curve:v = raw curve_of(x, y, c);
+    if (raw is_nearly_line(v)) {
+        c.verb = PathVerb.Line;
+        v = raw curve_of(x, y, c);
+    }
+    pass v;
 };
 
 // A curve that never leaves its first point has no direction.
@@ -502,13 +529,14 @@ pub struct:StrokeResult = { bool:ok; int64:used; };     // not ok when `out` or 
 // Writes the outline of a stroked path to `out`. `dashes` are lengths, none for a whole line. `steps` bounds the work.
 pub func:expand_stroke_to_filled_contours = StrokeResult(fixed int64[]:path, StrokeStyle:s, fixed int64[]:dashes, int64[]:out, int64:steps) never fails {
     Pen:p = Pen{ front: 0i64, back: out.len, steps: steps, full: false, half: s.half, cap: s.cap, join: s.join, miter: s.miter, tolerance: raw max64(s.tolerance, 1i64), down: false,
-                 x: 0i64, y: 0i64, way: Point{ x: 0i64, y: 0i64 }, start_x: 0i64, start_y: 0i64, start_way: Point{ x: 0i64, y: 0i64 }, rx: 0i64, ry: 0i64, hold: false, once: false, over: false };
+                 x: 0i64, y: 0i64, way: Point{ x: 0i64, y: 0i64 }, start_x: 0i64, start_y: 0i64, start_way: Point{ x: 0i64, y: 0i64 }, rx: 0i64, ry: 0i64, from: 0i64, to_left: 0i64,
+                 to_right: 0i64, box: Box{ x0: 0i64, y0: 0i64, x1: 0i64, y1: 0i64 }, hold: false, once: false, over: false };
     if (s.half <= 0i64) { pass StrokeResult{ ok: true, used: 0i64 }; }
     int64:num = 1i64;
     int64:den = 1i64;
-    if ((s.path_length > 0i64) && (dashes.len > 0i64)) {
-        num = raw path_length_of(path, p.tolerance);
-        den = s.path_length;
+    if ((s.path_length >= 0i64) && (dashes.len > 0i64)) {
+        num = is (s.path_length == 0i64) : TURN : raw max64(raw path_length_of(path, p.tolerance), 1i64);
+        den = raw max64(s.path_length, 1i64);
     }
     DashAt:start = raw dash_start(dashes, s.dash_offset, num, den);
     int64:x = 0i64;
@@ -624,10 +652,11 @@ func:draw_dashes = DashAt(Pen->:p, int64[]:out, Curve:c, DashAt:at, fixed int64[
         int64:here = t;
         // What begins just at the end of the curve belongs to the next one, if there is any
         while ((!p.full) && ((d.left < l.len - done) || ((d.left == l.len - done) && (l.t < T_ONE)))) unbounded {
-            if (p.steps <= 0i64) { p.full = true; }
-            p.steps = p.steps - 1i64;
+            // A place on a curve takes longer to find than one on a line
+            if (p.steps < c.degree) { p.full = true; }
+            p.steps = p.steps - c.degree;
             done = done + d.left;
-            int64:next = raw max64(raw parameter_at_length(c, from, l.t, l.len, done), here);
+            int64:next = raw max64(raw parameter_at_length(c, from, l.t, l.len, done, raw further(c, here, d.left), p.tolerance >> 5i64), here);
             if (p.hold) { p.hold = false; }
             else if (raw is_drawn(d)) {
                 if (next > here) { drop draw(p, out, c, here, next, p.join); }

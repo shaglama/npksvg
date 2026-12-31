@@ -8,7 +8,7 @@ mod:compiled_ir;
 use "../geom/fixed_math.npk".*;
 use "./svg_types.npk".*;
 
-pub fixed uint32:SVG_ASSET_MAGIC = 1096173646u32;       // NPVA
+pub fixed uint32:SVG_ASSET_MAGIC = 1096175694u32;       // NPVA
 pub fixed int64:SVG_ASSET_VERSION = 1i64;
 
 // Places of the head
@@ -49,7 +49,7 @@ pub fixed int64:SECTIONS = 10i64;
 pub fixed int64:NODE_WORDS = 12i64;
 pub fixed int64:STROKE_WORDS = 6i64;
 pub fixed int64:SLOT_WORDS = 4i64;
-pub fixed int64:GRADIENT_WORDS = 12i64;
+pub fixed int64:GRADIENT_WORDS = 13i64;
 pub fixed int64:STOP_WORDS = 3i64;
 pub fixed int64:IMAGE_WORDS = 12i64;
 pub fixed int64:NAME_WORDS = 2i64;
@@ -77,13 +77,26 @@ pub enum:SvgNodeKind = {
 #[derive(Copy)]
 pub enum:SvgPaintKind = { Slot; Gradient; };
 
+// The modes of CSS Compositing 1, and plus-lighter of its second level.
+#[derive(Copy)]
+pub enum:SvgBlend = {
+    Normal; Multiply; Screen; Overlay; Darken; Lighten; ColorDodge; ColorBurn; HardLight; SoftLight; Difference; Exclusion; Hue; Saturation; Color; Luminosity; PlusLighter;
+};
+pub fixed int64:BLEND_MODES = 17i64;
+
+// The share of red, green and blue in the luminance that a mask takes, of 65536.
+pub fixed int64[3]:SVG_LUMINANCE = [13933i64, 46871i64, 4732i64];
+
+pub fixed int64:MOST_NESTED = 1024i64;          // clips, layers and masks inside of each other
+
 #[derive(Copy)]
 pub struct:SvgDrawNode = {
     SvgNodeKind:kind;
     bool:even_odd;          // the rule for what is inside of the outline
     bool:luminance;         // a mask takes the luminance of what is drawn and its alpha, not only that
+    bool:linear;            // and that of linear light, instead of sRGB values
     SvgPaintKind:paint_kind;
-    int64:paint;            // index of a slot or gradient
+    int64:paint;            // index of a slot or gradient. For a layer, how it is put onto the rest: a number of SvgBlend
     int64:alpha;            // 0 to 65536
     int64:from;             // of the outline, in words of the section
     int64:count;
@@ -128,7 +141,9 @@ pub struct:SvgPaintSlot = { SvgSlotKind:kind; uint32:color; int64:name; int64:fa
 pub enum:SvgSpread = { Pad; Reflect; Repeat; };
 
 // Linear: the colours go from (x0, y0) to (x1, y1). Radial: the circle around (x0, y0) that ends at (x0 + x1, y0 + y1) and (x0 + x2, y0 + y2), which may make it
-// an ellipse; the colours go from the point (fx, fy) in it, in parts of these two directions with 16 fractional bits.
+// an ellipse; the colours go from the circle around (fx, fy) with the radius fr, in parts of these two directions with 16 fractional bits, to that circle. fr is 0 for a
+// point. If neither circle is in the other, what is outside of the cone around both has no colour. Before the first stop everything has its colour, and behind the last one that of the last; where two are at
+// the same place, the later one counts from there on.
 #[derive(Copy)]
 pub struct:SvgGradientDef = {
     bool:radial;
@@ -136,16 +151,17 @@ pub struct:SvgGradientDef = {
     int64:x0; int64:y0;
     int64:x1; int64:y1;
     int64:x2; int64:y2;
-    int64:fx; int64:fy;
+    int64:fx; int64:fy; int64:fr;
     int64:stop_from;
     int64:stop_count;
+    int64:scale;            // all of these coordinates are in units of 2^scale of asset space, because a gradient may begin far away
 };
 
 #[derive(Copy)]
 pub struct:SvgStop = { int64:offset; int64:slot; int64:alpha; };       // both with 16 fractional bits
 
 #[derive(Copy)]
-pub enum:SvgImageKind = { Png; Jpeg; Webp; };
+pub enum:SvgImageKind = { Png; Jpeg; Webp; Gif; };
 
 // The file of a picture, and where it goes: the corner of its first pixel, and the ways from there to the ends of the first row and column.
 #[derive(Copy)]
@@ -165,9 +181,7 @@ pub fixed int64:SVG_HAS_PATTERN = 2i64;
 pub fixed int64:SVG_HAS_FOREIGN_OBJECT = 4i64;
 pub fixed int64:SVG_HAS_ANIMATION = 8i64;
 pub fixed int64:SVG_HAS_SCRIPT = 16i64;
-pub fixed int64:SVG_HAS_BLEND_MODE = 32i64;
 pub fixed int64:SVG_HAS_LINEAR_RGB = 64i64;
-pub fixed int64:SVG_HAS_FOCAL_RADIUS = 128i64;
 pub fixed int64:SVG_HAS_OWN_VARIABLES = 256i64;     // `--name: value` in the document
 pub fixed int64:SVG_HAS_TEXT = 512i64;              // without a hook for it
 pub fixed int64:SVG_HAS_TEXT_PATH = 1024i64;
@@ -211,7 +225,7 @@ pub func:svg_node = SvgDrawNode(fixed uint32[]:w, int64:i) never fails {
     int64:at = (raw section_from(w, Section.Nodes)) + (i * NODE_WORDS);
     int64:head = raw word_at(w, at);
     pass SvgDrawNode{
-        kind: raw node_kind(head & 15i64), even_odd: (head & 16i64) != 0i64, luminance: (head & 32i64) != 0i64,
+        kind: raw node_kind(head & 15i64), even_odd: (head & 16i64) != 0i64, luminance: (head & 32i64) != 0i64, linear: (head & 128i64) != 0i64,
         paint_kind: is ((head & 64i64) != 0i64) : SvgPaintKind.Gradient : SvgPaintKind.Slot,
         path: head >> 8i64, from: raw word_at(w, at + 1i64), count: raw word_at(w, at + 2i64), paint: raw word_at(w, at + 3i64), alpha: raw word_at(w, at + 4i64),
         bounds: Box{ x0: raw signed_at(w, at + 5i64), y0: raw signed_at(w, at + 6i64), x1: raw signed_at(w, at + 7i64), y1: raw signed_at(w, at + 8i64) },
@@ -261,7 +275,7 @@ pub func:svg_gradient = SvgGradientDef(fixed uint32[]:w, int64:i) never fails {
         radial: (head & 1i64) != 0i64, spread: is (spread == 0i64) : SvgSpread.Pad : (is (spread == 1i64) : SvgSpread.Reflect : SvgSpread.Repeat),
         x0: raw signed_at(w, at + 1i64), y0: raw signed_at(w, at + 2i64), x1: raw signed_at(w, at + 3i64), y1: raw signed_at(w, at + 4i64),
         x2: raw signed_at(w, at + 5i64), y2: raw signed_at(w, at + 6i64), fx: raw signed_at(w, at + 7i64), fy: raw signed_at(w, at + 8i64),
-        stop_from: raw word_at(w, at + 9i64), stop_count: raw word_at(w, at + 10i64) };
+        stop_from: raw word_at(w, at + 9i64), stop_count: raw word_at(w, at + 10i64), scale: raw word_at(w, at + 11i64), fr: raw word_at(w, at + 12i64) };
 };
 
 pub func:svg_stop = SvgStop(fixed uint32[]:w, int64:i) never fails {
@@ -274,7 +288,7 @@ pub func:svg_image = SvgImage(fixed uint32[]:w, int64:i) never fails {
     int64:head = raw word_at(w, at);
     int64:kind = head & 15i64;
     pass SvgImage{
-        kind: is (kind == 0i64) : SvgImageKind.Png : (is (kind == 1i64) : SvgImageKind.Jpeg : SvgImageKind.Webp), smooth: (head & 16i64) != 0i64,
+        kind: is (kind == 0i64) : SvgImageKind.Png : (is (kind == 1i64) : SvgImageKind.Jpeg : (is (kind == 2i64) : SvgImageKind.Webp : SvgImageKind.Gif)), smooth: (head & 16i64) != 0i64,
         w: raw word_at(w, at + 1i64), h: raw word_at(w, at + 2i64), from: raw word_at(w, at + 3i64), len: raw word_at(w, at + 4i64),
         x: raw signed_at(w, at + 5i64), y: raw signed_at(w, at + 6i64), ax: raw signed_at(w, at + 7i64), ay: raw signed_at(w, at + 8i64),
         bx: raw signed_at(w, at + 9i64), by: raw signed_at(w, at + 10i64) };

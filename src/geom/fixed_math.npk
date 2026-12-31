@@ -29,6 +29,43 @@ pub func:narrowed = int64(int128:v) pure never fails {
     pass ((is (v > m) : m : (is (v < 0i128 - m) : 0i128 - m : v)) =>! int64);
 };
 
+// n / d rounded down, and no more than MOST, for n that isn't negative and d above 0. The division of 128 bits that the runtime has goes bit by bit; this one takes two digits
+// of 32 bits, each guessed from the upper half of d and never more than five too large (Knuth, volume 2, 4.3.1).
+func:quotient = int64(int128:n, int64:d) pure never fails {
+    if (d <= 0i64) { pass 0i64; }
+    if (n <= (MOST => int128)) { pass (n =>! int64) / d; }
+    if ((n >> 63i128) >= (d => int128)) { pass MOST; }
+    int64:up = raw clamp64(63i64 - (raw bit_length(d)), 0i64, 62i64);
+    int64:divisor = (((d => int128) << (up => int128)) & (MOST => int128)) =>! int64;
+    int64:upper = divisor >> 32i64;
+    if (upper <= 0i64) { pass MOST; }
+    int128:rest = n << (up => int128);
+    int64:low = (rest & 4294967295i128) =>! int64;
+    rest = rest >> 32i128;
+    int64:q = 0i64;
+    int64:digit = 0i64;
+    while (digit < 2i64) decreases (2i64 - digit) {
+        int64:guess = (raw narrowed(rest >> 32i128)) / upper;
+        rest = rest - ((guess => int128) * (divisor => int128));
+        int64:tries = 0i64;
+        while ((rest < 0i128) && (tries < 5i64)) decreases (5i64 - tries) {
+            guess = guess - 1i64;
+            rest = rest + (divisor => int128);
+            tries = tries + 1i64;
+        }
+        q = ((q & 2147483647i64) << 32i64) + (raw clamp64(guess, 0i64, 4294967295i64));
+        if (digit == 0i64) { rest = ((rest & (MOST => int128)) << 32i128) | (low => int128); }
+        digit = digit + 1i64;
+    }
+    pass q;
+};
+
+// n / d rounded towards zero, and between -MOST and MOST. 0 when d is 0. Not for the least n of all.
+pub func:divided = int64(int128:n, int64:d) pure never fails {
+    int64:q = raw quotient(is (n < 0i128) : 0i128 - n : n, raw abs64(d));
+    pass (is ((n < 0i128) != (d < 0i64)) : 0i64 - q : q);
+};
+
 // a * b / d, rounded to the nearest, halves away from zero. 0 when d is 0.
 pub func:mul_div_round = int64(int64:a, int64:b, int64:d) pure never fails {
     int128:n = (a => int128) * (b => int128);
@@ -39,8 +76,14 @@ pub func:mul_div_round = int64(int64:a, int64:b, int64:d) pure never fails {
     }
     if (m <= 0i128) { pass 0i64; }
     int128:half = m >> 1i128;
-    if (n < 0i128) { pass (raw narrowed(0i128 - ((half - n) / m))); }
-    pass (raw narrowed((n + half) / m));
+    if (m > (MOST => int128)) {
+        // Only the least of all numbers is so large
+        if (n < 0i128) { pass (raw narrowed(0i128 - ((half - n) / m))); }
+        pass (raw narrowed((n + half) / m));
+    }
+    int64:by = raw narrowed(m);
+    if (n < 0i128) { pass 0i64 - (raw quotient(half - n, by)); }
+    pass (raw quotient(n + half, by));
 };
 
 // a * b / 2^bits for bits from 1 to 62, rounded to the nearest, halves upward.
@@ -65,16 +108,18 @@ pub func:bit_length = int64(int64:v) pure never fails {
 // The largest whole number whose square is not above n. 0 for negative ones.
 pub func:isqrt_floor = int64(int64:n) pure never fails {
     if (n <= 0i64) { pass 0i64; }
-    // From above, each step of Newton's comes nearer, until it doesn't.
-    int64:r = 1i64 << (((raw bit_length(n)) + 1i64) >> 1i64);
+    // n is x 4^k with x from 1/4 to 1. The line sqrt(1/8) + sqrt(1/2) x is above the root, by 6 % at most. Each step of Newton's stays above it, and leaves half of the square of
+    // what was too much: 2^-39 of the root after three
+    int64:k = ((raw bit_length(n)) + 1i64) >> 1i64;
+    int64:r = (((91i64 << k) + (182i64 * (n >> k))) >> 8i64) + 2i64;
     int64:step = 0i64;
-    while (step < 40i64) decreases (40i64 - step) {
+    while (step < 3i64) decreases (3i64 - step) {
         if (r <= 0i64) { pass 0i64; }
-        int64:next = (r + (n / r)) >> 1i64;
-        if (next >= r) { pass r; }
-        r = next;
+        r = (r + (n / r)) >> 1i64;
         step = step + 1i64;
     }
+    r = raw min64(r, 3037000499i64);                // that of the largest n
+    if (r * r > n) { r = r - 1i64; }
     pass r;
 };
 
@@ -97,7 +142,7 @@ pub func:isqrt_floor_128 = int64(int128:n) pure never fails {
     // The root of the upper half has 31 good bits or more, and one step gives twice as many. It is never too small.
     int128:g = ((r + 1i64) => int128) << (shift => int128);
     if (g <= 0i128) { pass 0i64; }
-    g = (g + (n / g)) >> 1i128;
+    g = (g + (is (g > (MOST => int128)) : n / g : (raw quotient(n, raw narrowed(g))) => int128)) >> 1i128;
     int64:tries = 0i64;
     while ((g * g > n) && (tries < 4i64)) decreases (4i64 - tries) {
         g = g - 1i128;
@@ -230,7 +275,8 @@ func:tenths = int64(int64:m, int64:down, int64:bits) pure never fails {
         int64:rest = n - (q * d);
         pass (is (rest >= d - rest) : q + 1i64 : q);
     }
-    int64:first = raw min64(down, 18i64);
+    if (down <= 18i64) { pass (raw divided(((m => int128) << (bits => int128)) + ((TENS[down] >> 1i64) => int128), TENS[down])); }
+    int64:first = 18i64;
     int128:d = (TENS[first] => int128) * (TENS[down - first] => int128);
     if (d <= 0i128) { pass 0i64; }
     pass (raw narrowed((((m => int128) << (bits => int128)) + (d >> 1i128)) / d));

@@ -83,13 +83,15 @@ def expected(document: bytes) -> tuple[str, list | None]:
                 if space == XLINK and short == "href":
                     link = value
                 if number:
-                    kept.append((number, value.encode()))
+                    kept.append((number, b"", value.encode()))
+                elif not space:
+                    kept.append((-1, key.encode(), value.encode()))
             if link is not None and "href" not in dict(pairs):
-                kept.append((ATTRIBUTES["href"], link.encode()))
+                kept.append((ATTRIBUTES["href"], b"", link.encode()))
             node = len(nodes)
             add([tag, parent, -1, -1, parser.CurrentByteIndex, b"", kept])
         says = tag in (TAGS["text"], TAGS["style"]) or (says and local in ("tspan", "a", "textPath", "tref", "switch") and uri == SVG)
-        stack.append([node if tag else -1, says, -1])
+        stack.append([node, says, -1])
 
     def text(data: str) -> None:
         node, says, last = stack[-1]
@@ -126,7 +128,7 @@ def listed(data: bytes) -> list:
     while at < len(data):
         head = [number() for _ in range(5)]
         text = part()
-        out.append([*head, text, [(number(), part()) for _ in range(number())]])
+        out.append([*head, text, [((n := number()), part() if n < 0 else b"", part()) for _ in range(number())]])
     return out
 
 

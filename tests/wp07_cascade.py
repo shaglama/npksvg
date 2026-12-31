@@ -20,7 +20,7 @@ ERRORS = enum("SvgError", "contracts/svg_types.npk")
 SLOTS = enum("SvgSlotKind", "contracts/compiled_ir.npk")
 PAINTS = enum("PaintKind", "style/cascade_defs.npk")
 KINDS = enum("TreeKind", "style/cascade_defs.npk")
-FEATURES = {"filter": 1, "pattern": 2, "foreign": 4, "animation": 8, "script": 16, "blend": 32, "linear": 64, "own": 256, "external": 2048}
+FEATURES = {"filter": 1, "pattern": 2, "foreign": 4, "animation": 8, "script": 16, "own": 256, "external": 2048}
 FIELDS = """color visibility opacity fill.kind fill.slot fill.node fill-opacity fill-rule stroke.kind stroke.slot stroke.node stroke-opacity stroke-width cap join miter dashes
 dash-offset non-scaling paint-order clip-path clip-rule mask mask-type marker-start marker-mid marker-end stop-color stop-opacity overflow family.from family.to font-size
 font-weight font-style anchor space""".split()
@@ -100,7 +100,12 @@ TABLE = [
     (css("a > g rect{fill:red}", f'<a><g><g>{R}</g></g></a>'), "fill", RED), (css("a > g > rect{fill:red}", f'<a><g><g>{R}</g></g></a>'), "fill", BLACK),
     (css("#x .y rect{fill:red}", f'<g id="x"><g class="z y"><a>{R}</a></g></g>'), "fill", RED), (css("a, .a , b{fill:red}", R), "fill", RED), (css("rect:hover, .a{fill:red}", R), "fill", RED),
     (css("rect:hover{fill:red}", R), "fill", BLACK), (css("g + rect{fill:red}", f"<g/>{R}"), "fill", BLACK), (css("g ~ rect{fill:red}", f"<g/>{R}"), "fill", BLACK),
-    (css("rect[id]{fill:red}", R), "fill", BLACK), (css("rect::before{fill:red}", R), "fill", BLACK), (css("rect:first-child{fill:red}", R), "fill", BLACK), (css("*.a{fill:red}", R), "fill", RED),
+    (css("rect[id]{fill:red}", R), "fill", RED),
+    (css("[class~=b][id=r]{fill:red}rect.a.b{fill:lime}", R), "fill", "#ff00ff00"), (css("[class~=b][id=r]{fill:red}rect.b{fill:lime}", R), "fill", RED), (css("rect[data-x]{fill:red}", R), "fill", BLACK),
+    (css('rect[id="r" x]{fill:red}', R), "fill", BLACK), (css("rect[id=]{fill:red}", R), "fill", BLACK), (css("rect[id{fill:red}", R), "fill", BLACK), (css("rect[*|id]{fill:red}", R), "fill", BLACK),
+    (css("rect[data-x]{fill:red}", '<rect id="r" data-xy="1"/>'), "fill", BLACK), (css("rect[data-x='1,}{']{fill:red}", '<rect id="r" data-x = "1,}{"/>'), "fill", RED),
+    (css(r"rect[data-x='\31']{fill:red}", '<rect id="r" data-x="1"/>'), "fill", BLACK), (css("g[data-x] rect{fill:red}", f'<g data-x="">{R}</g>'), "fill", RED),
+    (css("rect[x]{fill:red}", '<rect id="r" xmlns:q="urn:q" q:x="1"/>'), "fill", BLACK), (css("rect::before{fill:red}", R), "fill", BLACK), (css("rect:first-child{fill:red}", R), "fill", BLACK), (css("*.a{fill:red}", R), "fill", RED),
     (css("Rect{fill:red}", R), "fill", BLACK), (css(".A{fill:red}", R), "fill", BLACK), (css("g#x > * > rect{fill:red}", f'<g id="x"><a>{R}</a></g>'), "fill", RED), (css("#q#r{fill:red}", R), "fill", BLACK),
     (css("#r#r{fill:red}#r{fill:blue}", R), "fill", RED), (css("g > {fill:red}", R), "fill", BLACK), (css(".a .a{fill:red}", R), "fill", BLACK),
     # What stands around rules
@@ -146,9 +151,21 @@ for (text, key, want), found in zip(TABLE, styles([t for t, _, _ in TABLE])):
 # --- Random selectors, next to a matcher that tries all ways
 
 
+def asks(name: str, how: str, value: str, fold: bool, attributes: dict[str, str]) -> bool:
+    """One [attribute] of a selector"""
+    has = attributes.get(name)
+    if has is None or not how:
+        return has is not None
+    if fold:
+        has, value = has.lower(), value.lower()
+    some = value != ""
+    return {"": True, "=": has == value, "~=": some and " " not in value and value in has.split(), "|=": has == value or has.startswith(value + "-"), "^=": some and has.startswith(value),
+            "$=": some and has.endswith(value), "*=": some and value in has}[how]
+
+
 def fits(compound: tuple, node: dict) -> bool:
-    tag, name, classes = compound
-    return tag in ("*", node["tag"]) and name in (None, node["id"]) and set(classes) <= set(node["class"])
+    tag, name, classes, tests = compound
+    return tag in ("*", node["tag"]) and name in (None, node["id"]) and set(classes) <= set(node["class"]) and all(asks(*t, node["more"]) for t in tests)
 
 
 def matches(selector: list, node: dict) -> bool:
@@ -167,38 +184,51 @@ def matches(selector: list, node: dict) -> bool:
     return False
 
 
+VALUES = ["a", "b", "a-b", "a b", "ba", "A", "", "abab b"]
+
+
+def written(name: str, how: str, value: str, fold: bool) -> str:
+    pad = lambda: rng.choice(["", "", " "])
+    if not how:
+        return f"[{pad()}{name}{pad()}]"
+    quote = rng.choice(["'", '"', "" if re.fullmatch(r"[a-zA-Z-]+", value) else "'"])
+    return f"[{pad()}{name}{pad()}{how}{pad()}{quote}{value}{quote}{rng.choice(' ' if not quote else ['', ' ']) + rng.choice('iI') if fold else pad()}{pad()}]"
+
+
 def some_selector() -> tuple[str, list]:
     parts, text = [], ""
     for i in range(rng.choice((1, 1, 2, 2, 3, 4))):
         tag = rng.choice(["*", "", "g", "a", "rect", "svg"])
         name = rng.choice([None] * 5 + ["p", "q", "r"])
         classes = rng.sample("xyz", rng.choice((0, 0, 1, 1, 2)))
-        if not tag and name is None and not classes:
+        tests = [(rng.choice(["data-k", "k", "width"]), rng.choice(["", "=", "~=", "|=", "^=", "$=", "*="]), rng.choice(VALUES[:-1]), rng.random() < 0.2) for _ in range(rng.choice((0, 0, 0, 1, 2)))]
+        if not tag and name is None and not classes and not tests:
             tag = "*"
         joint = rng.choice([">", " "]) if i else ""
-        text += {"": "", ">": rng.choice([">", " > ", "> "]), " ": rng.choice([" ", "\n "])}[joint] + tag + "".join(rng.sample([f"#{name}"] * (name is not None) + [f".{c}" for c in classes], (name is not None) + len(classes)))
-        parts.append((joint, (tag or "*", name, classes)))
+        text += {"": "", ">": rng.choice([">", " > ", "> "]), " ": rng.choice([" ", "\n "])}[joint] + tag + "".join(rng.sample([f"#{name}"] * (name is not None) + [f".{c}" for c in classes] + [written(*t) for t in tests], (name is not None) + len(classes) + len(tests)))
+        parts.append((joint, (tag or "*", name, classes, tests)))
     return text, parts
 
 
 documents, wants = [], []
 for _ in range(1500):
-    nodes = [{"tag": "svg", "id": None, "class": [], "parent": None}]
+    nodes = [{"tag": "svg", "id": None, "class": [], "parent": None, "more": {}}]
     rules = [some_selector() for _ in range(rng.randrange(1, 25))]
     sheet = "".join(f"{t}{{stroke-miterlimit:{i + 10};fill-opacity:{i / 1000}}}" for i, (t, _) in enumerate(rules))
 
     def make(parent: dict, depth: int) -> str:
         out = ""
         for _ in range(rng.randrange(1, 4) if depth < 6 else 0):
-            n = {"tag": rng.choice(["g", "a", "rect"]), "id": rng.choice(["p", "q", "r", None, None]), "class": rng.choices("xyz", k=rng.choice((0, 1, 1, 2))), "parent": parent}
+            n = {"tag": rng.choice(["g", "a", "rect"]), "id": rng.choice(["p", "q", "r", None, None]), "class": rng.choices("xyz", k=rng.choice((0, 1, 1, 2))), "parent": parent,
+                 "more": {k: rng.choice(VALUES) for k in ("data-k", "k", "width") if rng.random() < 0.4}}
             nodes.append(n)
             inside = make(n, depth + 1) if len(nodes) < 60 else ""
-            out += f"<{n['tag']}" + (f' id="{n["id"]}"' if n["id"] else "") + (f' class=" {rng.choice([" ", "  "]).join(n["class"])} "' if n["class"] else "") + f">{inside}</{n['tag']}>"
+            out += f"<{n['tag']}" + (f' id="{n["id"]}"' if n["id"] else "") + (f' class=" {rng.choice([" ", "  "]).join(n["class"])} "' if n["class"] else "") + "".join(f' {k}="{v}"' for k, v in n["more"].items()) + f">{inside}</{n['tag']}>"
         return out
 
     documents.append(css(sheet, make(nodes[0], 0)))
     wants.append((nodes, rules))
-weight = lambda s: (sum(c[1] is not None for _, c in s), sum(len(c[2]) for _, c in s), sum(c[0] != "*" for _, c in s))
+weight = lambda s: (sum(c[1] is not None for _, c in s), sum(len(c[2]) + len(c[3]) for _, c in s), sum(c[0] != "*" for _, c in s))
 size, checked = 2 + len(FIELDS), 0
 for text, (nodes, rules), (error, _, _, values, _) in zip(documents, wants, ask(0, [(d,) for d in documents])):
     assert error == "None"
@@ -277,7 +307,7 @@ assert features == -1 and not nodes
 assert a[1].clip == c[1].clip == (1, 2, 4, 6) and b[1].clip is None and a[1].view == (300, 150) and a[2].view == (3, 4) and c[2].view == (1, 1)
 [(_, _, a)] = trees([(svg('<rect id="r"/><g><use href="#r"/></g>'),)])
 assert [n.context for n in a] == [-1, -1, -1, -1, 3, 3]
-flags = {'<g filter="url(#f)"/>': "filter", "<foreignObject/>": "foreign", "<script/>": "script", "<rect><animate/></rect>": None, "<g><set/></g>": "animation", '<g style="mix-blend-mode:multiply"/>': "blend",
+flags = {'<g filter="url(#f)"/>': "filter", "<foreignObject/>": "foreign", "<script/>": "script", "<rect><animate/></rect>": None, "<g><set/></g>": "animation", '<g style="mix-blend-mode:multiply"/>': None,
          '<g style="mix-blend-mode:normal;filter:none"/>': None, '<g style="--a:red"/>': "own", '<use href="a.svg#b"/>': "external", '<rect fill="url(a.svg#b)"/>': "external"}
 for (text, want), (_, features, _) in zip(flags.items(), trees([(svg(t),) for t in flags])):
     assert features == (FEATURES[want] if want else 0), (text, features)

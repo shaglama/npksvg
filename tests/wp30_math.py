@@ -40,7 +40,13 @@ rows = [(anything(), anything(), anything()) for _ in range(COUNT)]
 rows += [(a, b, c) for a in EDGES for b in EDGES for c in EDGES]
 near = [(q * d // b + rng.randrange(-1, 2), b, d) for q, b, d in ((anything() >> 2, anything() >> 34 or 1, anything() >> 34 or 1) for _ in range(COUNT // 4))]
 near = [r for r in near if abs(r[0]) <= MOST]
+# Where a guess of a digit of the quotient is farthest off: the upper half of the divisor is as small as it can be, and the lower one as large
+hard = [(((1 << 62) + (1 << rng.randrange(1, 33)) - 1) >> rng.randrange(30), rng.getrandbits(rng.randrange(1, 63))) for _ in range(COUNT // 8)]
+hard = [(d, q, d) for d, q in hard] + [((d * q + r) // b, b, d) for d, q in hard for b in (rng.getrandbits(62) | 1 << 61,) for r in (-1, 0, d - 1) if abs(d * q + r) // b <= MOST]
+near += hard
 assert ask(0, rows + near) == [rounded(a * b, d) if d else 0 for a, b, d in rows + near]
+toward_zero = lambda n, d: max(-MOST, min(MOST, abs(n) // abs(d) * (1 if (n < 0) == (d < 0) else -1))) if d else 0
+assert ask(11, rows + near) == [toward_zero(a * b, max(d, -MOST)) for a, b, d in rows + near]
 shifts = [(a, b, rng.randrange(-1, 65)) for a, b, _ in rows]
 assert ask(1, shifts) == [max(-MOST, min(MOST, (a * b + (1 << (s - 1))) >> s)) if 1 <= s <= 62 else 0 for a, b, s in shifts]
 

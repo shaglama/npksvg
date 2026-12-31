@@ -50,7 +50,15 @@ func:run = NIL(string:path) never fails {
                     int64:k = 0i64;
                     while (k < n.attr_count) decreases (n.attr_count - k) {
                         XmlAttr:a = x.attrs[n.attrs + k];
-                        drop put64(@o, a.name);
+                        drop put64(@o, raw max64(a.name, -1i64));
+                        if (a.name < 0i64) {
+                            int64:e = 0i64 - a.name;
+                            while (e < t.used) decreases (t.used - e) {
+                                if ((t.bytes[e] == 61u8) || (t.bytes[e] <= 32u8)) { break; }
+                                e = e + 1i64;
+                            }
+                            drop put_part(@o, t.bytes[0i64...t.used], 0i64 - a.name, e);
+                        }
                         drop put_part(@o, t.bytes[0i64...t.used], a.from, a.to);
                         k = k + 1i64;
                     }

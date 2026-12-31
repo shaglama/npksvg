@@ -6,6 +6,7 @@ from array import array
 import math
 from pathlib import Path
 import random
+import re
 
 from suite import Program, spread
 import numpy as np
@@ -21,7 +22,7 @@ CAPS, JOINS = ["butt", "round", "square"], ["miter", "miter-clip", "round", "bev
 
 def case(path: str, width: float = 1, cap: str = "butt", join: str = "miter", miter: float = 4, dashes: tuple = (), offset: float = 0, tolerance: float = 1 / 256, length: float = 0, kind: int = 0) -> tuple:
     data = array("q", [len(dashes), *(round(d * ONE) for d in dashes)]).tobytes() + path.encode()
-    return (round(width * ONE), CAPS.index(cap) | JOINS.index(join) << 4 | kind, round(miter * 65536), round(offset * ONE), max(1, round(tolerance * ONE)), round(length * ONE), data)
+    return (round(width * ONE), CAPS.index(cap) | JOINS.index(join) << 4 | kind, round(miter * 65536), round(offset * ONE), max(1, round(tolerance * ONE)), round(length * ONE) or -1, data)
 
 
 def outlines(answer: tuple) -> list[np.ndarray] | None:
@@ -88,7 +89,7 @@ def difference(job: tuple) -> tuple[float, float]:
 
 
 # What resvg does otherwise, and why
-UNLIKE = {("M20 20H80V80H20z", "length"): "resvg has no pathLength"}
+UNLIKE = {("M20 20H80V80H20z", "length"): "resvg has no pathLength", ("M50 40a10 10 0 1 1 -.01 0z", "width"): "resvg leaves a hole in a circle whose line is wider than it"}
 kept = [s for s in shapes if not any(s[0] == p and k in s[1] for p, k in UNLIKE)]
 answers = program.batch([], [case(p, **s) for p, s in kept], both=True)
 results = spread(difference, list(zip(kept, answers)))
@@ -97,12 +98,49 @@ for (path, style), (most, mean) in zip(kept, results):
 print(f"{len(kept)} strokes next to resvg: no pixel is off by more than {max(r[0] for r in results) * 255:.1f} of 255")
 
 
-# --- The borders of smooth curves are half of the width away from them
+# --- Closed shapes with lines that are as wide as they are, or nearly: what is near the line is covered, also when nothing is left open
 
 
 def curve_points(p: np.ndarray, n: int) -> np.ndarray:
     t = np.linspace(0, 1, n + 1)[:, None]
     return (1 - t) ** 3 * p[0] + 3 * t * (1 - t) ** 2 * p[1] + 3 * t * t * (1 - t) * p[2] + t ** 3 * p[3]
+
+
+def flat(path: str) -> np.ndarray:
+    """The corners of a path of M, C and Z, with many of them on its curves"""
+    v = [float(x) for x in re.findall(r"[-.\d]+", path)]
+    points = [np.array(v[:2])]
+    for i in range(2, len(v), 6):
+        points += list(curve_points(np.array([points[-1], *np.reshape(v[i:i + 6], (3, 2))]), 200)[1:])
+    return np.array([*points, points[0]])
+
+
+def oval(x: float, y: float, turned: float = 0) -> str:
+    k, c, s = 0.5522847, math.cos(math.radians(turned)), math.sin(math.radians(turned))
+    around = [(1, 0), (1, k), (k, 1), (0, 1), (-k, 1), (-1, k), (-1, 0), (-1, -k), (-k, -1), (0, -1), (k, -1), (1, -k), (1, 0)]
+    row = [f"{50 + p * x * c - q * y * s:.6f} {50 + p * x * s + q * y * c:.6f}" for p, q in around]
+    return f"M{row[0]}C{' '.join(row[1:])}Z"
+
+
+def uncovered(job: tuple) -> tuple[int, int]:
+    """How many pixels in the line are open, and how many far from it aren't"""
+    (path, width), answer = job
+    mine = coverage(flattened(outlines(answer), 1), 100, 100)
+    p = flat(path)
+    a, d = p[:-1], np.diff(p, axis=0)
+    x = np.stack(np.meshgrid(np.arange(100) + 0.5, np.arange(100) + 0.5), axis=-1).reshape(-1, 1, 2)
+    along = np.clip(((x - a) * d).sum(axis=2) / np.maximum((d * d).sum(axis=1), 1e-18), 0, 1)
+    away = np.sqrt((((a + along[..., None] * d) - x) ** 2).sum(axis=2).min(axis=1)).reshape(100, 100)
+    return int(((away < width / 2 - 0.8) & (mine < 0.99)).sum()), int(((away > width / 2 + 0.8) & (mine > 0.01)).sum())
+
+
+closed = [oval(*s) for s in ((10, 10), (25, 10), (8, 20, 30), (25, 24, 45))] + ["M50 50C80 20 90 60 50 60C10 60 20 20 50 50Z", "M40 40C60 30 70 50 50 65C40 72 30 45 40 40Z", "M30 30C90 30 90 70 30 70Z", "M50 20C50 20 80 70 80 70C80 70 20 70 20 70Z"]
+wide = [(p, w) for p in closed for w in (4, 12, 16, 19, 21, 24, 30, 38, 42, 47)] + [(p, w) for p in closed if "M50 50C" not in p for w in (60, 75, 140)]
+found = spread(uncovered, list(zip(wide, program.batch([], [case(p, w, join="round", tolerance=1 / 64) for p, w in wide]))))
+assert not any(max(f) for f in found), [(w, f) for w, f in zip(wide, found) if max(f)]
+
+# --- The borders of smooth curves are half of the width away from them
+
 
 
 def gentle(p: np.ndarray, half: float) -> bool:
@@ -213,5 +251,5 @@ for level in "O0", "O2":
     program.run(level=level)
 program.no_floats()
 program.prove("proof_curves", "proof_dashes", domains="interval")
-print(f"WP-13 PASS: {len(kept)} strokes cover what they cover in resvg, the borders of {len(borders)} smooth curves are never farther off than {max(b[0] for b in borders):.2f} times the tolerance, "
+print(f"WP-13 PASS: {len(kept)} strokes cover what they cover in resvg, {len(wide)} wide ones what is near them, the borders of {len(borders)} smooth curves are never farther off than {max(b[0] for b in borders):.2f} times the tolerance, "
       f"dashes on {len(CURVES)} kinds of curves end where they should, and {len(wild)} others of any size end")

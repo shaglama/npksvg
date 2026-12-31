@@ -70,7 +70,8 @@ func:over = int64(int64:v, int128:det) pure never fails {
     }
     if (more < 72i64) { d = (d + (1i128 << ((71i64 - more) => int128))) >> ((72i64 - more) => int128); }
     if (d <= 0i128) { pass (is (n < 0i128) : -INT64_MOST : INT64_MOST); }
-    pass (raw narrowed(is (n < 0i128) : 0i128 - (((d >> 1i128) - n) / d) : (n + (d >> 1i128)) / d));
+    n = is (n < 0i128) : n - (d >> 1i128) : n + (d >> 1i128);
+    pass (is (d <= (INT64_MOST => int128)) : raw divided(n, raw narrowed(d)) : raw narrowed(n / d));
 };
 
 // No length grows by more than this factor, which has 36 fractional bits.

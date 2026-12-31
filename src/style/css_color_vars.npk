@@ -232,6 +232,8 @@ func:function_colour = ParsedColour(fixed uint8[]:b, int64:from, int64:to, bool:
         }
     }
     if ((n < 3i64) || (i < stop)) { pass NO_COLOUR; }
+    // With commas, all three are numbers or all are percentages
+    if (commas && (!hsl) && ((percent[0i64] != percent[1i64]) || (percent[1i64] != percent[2i64]))) { pass NO_COLOUR; }
     int64:alpha = raw byte_of(v[3i64], is (percent[3i64]) : HUNDRED : ONE);
     if (!hsl) {
         int64[3]:c = [0i64, 0i64, 0i64];
@@ -252,20 +254,9 @@ func:function_colour = ParsedColour(fixed uint8[]:b, int64:from, int64:to, bool:
                                                 raw byte_of(raw hue_channel(low, high, v[0i64] - (120i64 * ONE)), ONE)) };
 };
 
-// A colour that the document says itself, which is all of b[from...to]. An ICC colour behind it is left out, as SVG 1.1 allows.
+// A colour that the document says itself, which is all of b[from...to].
 pub func:parse_plain_colour = ParsedColour(fixed uint8[]:b, int64:from, int64:to) never fails {
     Span:s = raw trimmed(b, from, to);
-    int64:i = s.from;
-    while (i < s.to) decreases (s.to - i) {
-        if (raw is_space(b[i])) {
-            Span:rest = raw trimmed(b, i, s.to);
-            if (raw begins(b, rest.from, rest.to, "icc-color(")) {
-                s.to = i;
-                break;
-            }
-        }
-        i = i + 1i64;
-    }
     if (s.from >= s.to) { pass NO_COLOUR; }
     if (b[s.from] == 35u8) { pass (raw hex_colour(b, s.from + 1i64, s.to)); }
     if (raw begins(b, s.from, s.to, "rgba(")) { pass (raw function_colour(b, s.from + 4i64, s.to, false)); }
@@ -370,6 +361,30 @@ pub func:parse_svg_color_or_slot = int64(fixed uint8[]:b, int64:from, int64:to, 
     while (depth > 0i64) decreases depth {
         depth = depth - 1i64;
         slot = raw slot_of(p, SvgPaintSlot{ kind: SvgSlotKind.ThemeVar, color: 0u32, name: names[depth], fallback: slot });
+    }
+    pass slot;
+};
+
+// The slot that paints like `slot` where currentColor is the slot `color`.
+pub func:with_current_color = int64(PaintSlots->:p, int64:slot, int64:color) never fails {
+    int64[9]:names = [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64];
+    int64:depth = 0i64;
+    int64:i = slot;
+    while ((i >= 0i64) && (depth < 9i64)) decreases (9i64 - depth) {
+        SvgPaintSlot:s = p.slots[i];
+        if (s.kind == SvgSlotKind.CurrentColor) {
+            if (i == color) { pass slot; }
+            i = color;
+            while (depth > 0i64) decreases depth {
+                depth = depth - 1i64;
+                i = raw slot_of(p, SvgPaintSlot{ kind: SvgSlotKind.ThemeVar, color: 0u32, name: names[depth], fallback: i });
+            }
+            pass i;
+        }
+        if (s.kind != SvgSlotKind.ThemeVar) { pass slot; }
+        names[depth] = s.name;
+        depth = depth + 1i64;
+        i = s.fallback;
     }
     pass slot;
 };

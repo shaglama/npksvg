@@ -44,8 +44,20 @@ pub struct:SvgBudget = {
 
 pub fixed SvgBudget:SVG_BUDGET = SvgBudget{
     max_input_bytes: 16777216i64, max_xml_depth: 128i64, max_attrs_per_elem: 128i64, max_xml_nodes: 262144i64, max_use_depth: 32i64,
-    max_expanded_nodes: 65536i64, max_contour_cmds: 262144i64, max_style_ops: 16777216i64, max_style_rules: 4096i64, max_layer_depth: 32i64,
+    max_expanded_nodes: 65536i64, max_contour_cmds: 1048576i64, max_style_ops: 16777216i64, max_style_rules: 4096i64, max_layer_depth: 32i64,
     max_image_pixels: 16777216i64, max_arena_bytes: 67108864i64 };
+
+pub struct:SvgCompileOptions = {
+    SvgBudget:budget;
+    int64:max_render_extent_px;     // the largest size in pixels at which the longer side of the view box is drawn: outlines are exact to a sixteenth of a pixel there
+    bool:keep_ids;                  // every node says from which element it comes, for hit tests
+    string:lang;                    // for systemLanguage
+    string:root_id;                 // draws only the element with this id, where it is. "" for all of the document
+};
+
+pub func:svg_options = SvgCompileOptions() never fails {
+    pass SvgCompileOptions{ budget: SVG_BUDGET, max_render_extent_px: 4096i64, keep_ids: false, lang: "en", root_id: "" };
+};
 
 // Coordinates and lengths of an element are in its own units, with 24 fractional bits and below 2^31 in size.
 pub fixed int64:LOCAL_BITS = 24i64;
